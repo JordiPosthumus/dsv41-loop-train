@@ -533,11 +533,12 @@ async function refresh() {
         : `Fast 12-row pulse every ${meta.probe_val_every || 25} steps (Stock ${refStock}) · steps: ${probes12.map(v => v.step).join(', ') || 'none yet'}`;
     }
 
+    const hasT3 = (meta.max_passes || 3) >= 3 || probes.some(p => p.nll_by_T && p.nll_by_T['3'] !== undefined);
     const hasT4 = (meta.max_passes || 4) >= 4 || probes.some(p => p.nll_by_T && p.nll_by_T['4'] !== undefined);
     const hasStop = (meta.lam_stop || 0) > 0 || steps.some(x => (x.stop || 0) > 0);
 
     const gatesSubEl = document.getElementById('gates-sub-tag');
-    if (gatesSubEl) gatesSubEl.textContent = hasT4 ? 'p1 (T=2) · p2 (T=3) · p3 (T=4)' : 'p1 (T=2) · p2 (T=3)';
+    if (gatesSubEl) gatesSubEl.textContent = meta.is_dpo ? 'Pref Acc (p1) · Grad Norm (p2)' : (hasT4 ? 'p1 (T=2) · p2 (T=3) · p3 (T=4)' : (hasT3 ? 'p1 (T=2) · p2 (T=3)' : 'p1 gs (T=2) · p1 gm (T=2)'));
     const klTitleEl = document.getElementById('kl-title');
     if (klTitleEl) klTitleEl.innerHTML = hasStop ? 'KL Anchor &amp; <code>&lt;/think&gt;</code> Stop Guard' : 'KL Retention Anchor';
     const vhTitleEl = document.getElementById('val-hist-title');
@@ -547,18 +548,18 @@ async function refresh() {
     const lp48 = vals48[vals48.length - 1];
     const lp = activePts[activePts.length - 1] || probes[probes.length - 1];
     const g2 = lp ? lp.loop_gain_by_T['2'] : null;
-    const g3 = lp ? lp.loop_gain_by_T['3'] : null;
-    const g4 = lp ? lp.loop_gain_by_T['4'] : null;
+    const g3 = lp && lp.loop_gain_by_T ? lp.loop_gain_by_T['3'] : null;
+    const g4 = lp && lp.loop_gain_by_T ? lp.loop_gain_by_T['4'] : null;
     const st2 = lp && lp.loop_state_gain_by_T ? lp.loop_state_gain_by_T['2'] : null;
-    const gainTitle = hasT4 ? 'T=2 / T=3 / T=4' : 'T=2 / T=3';
+    const gainTitle = hasT4 ? 'T=2 / T=3 / T=4' : (hasT3 ? 'T=2 / T=3' : 'T=2');
     const gainValStr = hasT4
       ? `${signed(g2, 4)} / ${signed(g3, 4)} / ${signed(g4, 4)}`
-      : `${signed(g2, 4)} / ${signed(g3, 4)}`;
-    const gateTitle = hasT4 ? 'p1 / p2 / p3' : 'p1 / p2';
+      : (hasT3 ? `${signed(g2, 4)} / ${signed(g3, 4)}` : `${signed(g2, 4)}`);
+    const gateTitle = meta.is_dpo ? 'Acc / Grad' : (hasT4 ? 'p1 / p2 / p3' : (hasT3 ? 'p1 / p2' : 'p1 gs / gm'));
     const gateValStr = hasT4
       ? `${last ? fmt(last.p1, 4) : '—'} / ${last ? fmt(last.p2, 4) : '—'} / ${last ? fmt(last.p3, 4) : '—'}`
       : `${last ? fmt(last.p1, 4) : '—'} / ${last ? fmt(last.p2, 4) : '—'}`;
-    const gateSubStr = hasT4 ? 'Pass 2, 3 &amp; 4 entry valves' : 'Pass 2 &amp; 3 entry valves';
+    const gateSubStr = meta.is_dpo ? 'Pair win rate &amp; grad norm' : (hasT4 ? 'Pass 2, 3 &amp; 4 entry valves' : (hasT3 ? 'Pass 2 &amp; 3 entry valves' : 'Dedicated Pass 2 (T=2) gs &amp; gm'));
     const stopSubStr = hasStop ? ` · Stop: ${last ? fmt(last.stop, 4) : '—'}` : '';
     document.getElementById('kpis').innerHTML = `
       <div class="card">
@@ -587,8 +588,8 @@ async function refresh() {
     const probeSteps = probes.map(p => p.step);
 
     const gateSeries = [
-      { label: 'p1 (T=2)', color: 'var(--c1)', ys: steps.map(x => x.p1) },
-      { label: 'p2 (T=3)', color: 'var(--c3)', ys: steps.map(x => x.p2) },
+      { label: meta.is_dpo ? 'Pair Acc' : (hasT3 ? 'p1 (T=2)' : 'p1 gs (T=2)'), color: 'var(--c1)', ys: steps.map(x => x.p1) },
+      { label: meta.is_dpo ? 'Grad Norm' : (hasT3 ? 'p2 (T=3)' : 'p1 gm (T=2)'), color: 'var(--c3)', ys: steps.map(x => x.p2) },
     ];
     if (hasT4) gateSeries.push({ label: 'p3 (T=4)', color: 'var(--c4)', ys: steps.map(x => x.p3) });
 
@@ -652,8 +653,10 @@ async function refresh() {
       const testSeries = [
         { label: `Gates=0 (${activeTag})`, color: 'var(--warn)', ys: [0, ...activePts.map(p => p.nll_by_T_gates0['2'] - p.nll_by_T['1'])], dash: true, dots: true, w: 1.8 },
         { label: `T=2 (${activeTag})`, color: 'var(--c1)', ys: [0, ...activePts.map(p => p.nll_by_T['2'] - p.nll_by_T['1'])], dots: true, w: 2.5 },
-        { label: `T=3 (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => p.nll_by_T['3'] - p.nll_by_T['1'])], dots: true, w: 2.5 },
       ];
+      if (hasT3) {
+        testSeries.push({ label: `T=3 (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => p.nll_by_T['3'] !== undefined ? (p.nll_by_T['3'] - p.nll_by_T['1']) : null)], dots: true, w: 2.5 });
+      }
       if (hasT4) {
         testSeries.push({ label: `T=4 (${activeTag})`, color: 'var(--c4)', ys: [0, ...activePts.map(p => p.nll_by_T['4'] !== undefined ? (p.nll_by_T['4'] - p.nll_by_T['1']) : null)], dots: true, w: 2.2 });
       }
@@ -681,9 +684,11 @@ async function refresh() {
 
       const valSeries = [
         { label: `T=2 Δ (${activeTag})`, color: 'var(--c1)', ys: [0, ...activePts.map(p => -p.loop_gain_by_T['2'])], dots: true, w: 2.4 },
-        { label: `T=3 Δ (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => -p.loop_gain_by_T['3'])], dots: true, w: 2.4 },
         { label: `T=2 State Δ`, color: 'var(--c2)', ys: [0, ...activePts.map(p => { const v = (p.loop_state_gain_by_T || {})['2']; return v !== undefined && v !== null ? -v : null; })], dots: true, w: 2.2, dash: true }
       ];
+      if (hasT3) {
+        valSeries.splice(1, 0, { label: `T=3 Δ (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => p.loop_gain_by_T['3'] !== undefined ? -p.loop_gain_by_T['3'] : null)], dots: true, w: 2.4 });
+      }
       if (hasT4) {
         valSeries.splice(2, 0, { label: `T=4 Δ (${activeTag})`, color: 'var(--c4)', ys: [0, ...activePts.map(p => p.loop_gain_by_T['4'] !== undefined ? -p.loop_gain_by_T['4'] : null)], dots: true, w: 2.2 });
       }
@@ -724,8 +729,8 @@ async function refresh() {
         <tbody>
           <tr><td>Stock T=1 Baseline</td><td>${lp12 ? fmt(lp12.nll_by_T['1'], 5) : '—'}</td><td>${lp48 ? fmt(lp48.nll_by_T['1'], 5) : '—'}</td></tr>
           <tr><td>Best Δ Error vs Stock</td>
-            <td class="ok"><strong>${lp12 ? signed(Math.min(lp12.nll_by_T['2'], lp12.nll_by_T['3'], hasT4 ? (lp12.nll_by_T['4'] ?? 99) : 99) - lp12.nll_by_T['1'], 5) : '—'}</strong></td>
-            <td class="ok"><strong>${lp48 ? signed(Math.min(lp48.nll_by_T['2'], lp48.nll_by_T['3'], hasT4 ? (lp48.nll_by_T['4'] ?? 99) : 99) - lp48.nll_by_T['1'], 5) : '—'}</strong></td>
+            <td class="ok"><strong>${lp12 ? signed(Math.min(lp12.nll_by_T['2'], lp12.nll_by_T['3'] ?? 99, hasT4 ? (lp12.nll_by_T['4'] ?? 99) : 99) - lp12.nll_by_T['1'], 5) : '—'}</strong></td>
+            <td class="ok"><strong>${lp48 ? signed(Math.min(lp48.nll_by_T['2'], lp48.nll_by_T['3'] ?? 99, hasT4 ? (lp48.nll_by_T['4'] ?? 99) : 99) - lp48.nll_by_T['1'], 5) : '—'}</strong></td>
           </tr>
           <tr><td>T=2 Gain (vs Gates=0)</td><td>${lp12 ? fmtCell(lp12.loop_gain_by_T['2']) : '—'}</td><td>${lp48 ? fmtCell(lp48.loop_gain_by_T['2']) : '—'}</td></tr>
           <tr><td>T=2 State Gain</td><td>${lp12 ? fmtCell((lp12.loop_state_gain_by_T||{})['2']) : '—'}</td><td>${lp48 ? fmtCell((lp48.loop_state_gain_by_T||{})['2']) : '—'}</td></tr>
@@ -823,11 +828,6 @@ def _latest_log(requested: str | None = None) -> tuple[str, Path | None]:
         for p in logs:
             if p.parent.name == requested:
                 return (p.parent.name, p)
-    # Default to the most recent run that includes validation curves (Phase-2B SFT), unless requested
-    for p in logs:
-        txt = p.read_text(errors="ignore")
-        if '"probe_val"' in txt or '"val"' in txt:
-            return (p.parent.name, p)
     return (logs[0].parent.name, logs[0])
 
 
@@ -935,23 +935,28 @@ def read_status(requested_run: str | None = None) -> dict:
                 meta["ret_seen"] += n_ret
                 if not r.get("lora_frozen", False):
                     meta["lora_sup_seen"] += n_sup
+                ent = r.get("entry") or {}
+                p1_d = ent.get("p1") or {}
+                p2_d = ent.get("p2") or {}
+                p3_d = ent.get("p3") or {}
                 steps.append({
                     "s": r["step"],
                     "ce": r.get("ce_unweighted") if r.get("ce_unweighted") is not None else r["ce"],
                     "ce_w": r["ce"],
                     "kl": r["kl"],
                     "stop": r.get("stop", 0.0),
-                    "p1": r["entry"]["p1"]["gs_absmax"],
-                    "p2": r["entry"]["p2"]["gs_absmax"],
-                    "p3": (r["entry"].get("p3") or {}).get("gs_absmax", 0.0),
+                    "p1": p1_d.get("gs_absmax", 0.0),
+                    "p2": p2_d["gs_absmax"] if "gs_absmax" in p2_d else p1_d.get("gm_absmax", 0.0),
+                    "p3": p3_d.get("gs_absmax", 0.0),
                     "t": r["t_step_s"],
                     "peak": r["peak_gb"],
                 })
             elif ev in ("val", "probe_val"):
                 vals.append(r)
         if meta["is_dpo"] and steps:
-            meta["total_steps"] = max(32, steps[-1]["s"])
-            meta["max_passes"] = 3
+            if meta["total_steps"] == 600:
+                meta["total_steps"] = max(14, steps[-1]["s"])
+            meta["max_passes"] = 2
     return {
         "now": time.strftime("%H:%M:%S"),
         "run_name": run_name,

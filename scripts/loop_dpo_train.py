@@ -170,13 +170,27 @@ def _dpo_margin_masks(pos_row: dict[str, Any], neg_row: dict[str, Any]) -> tuple
     pos_ids, pos_ls = pos_row["input_ids"], int(pos_row["loss_start"])
     neg_ids, neg_ls = neg_row["input_ids"], int(neg_row["loss_start"])
 
-    # Restrict DPO contrast to <think>...</think> on single-turn verified long_pass pairs
+    # Restrict DPO contrast to <think>...</think> on single-turn verified long_pass AND multi-turn same_outcome_* pairs
+    # so negative gradients NEVER unlearn verified code, valid <|DSML|> tool calls, or passing edits!
     if neg_row.get("dpo_contrast") == "long_pass":
         p_te = pos_row.get("think_end")
         n_te = neg_row.get("think_end")
         if p_te is not None and n_te is not None and int(p_te) >= pos_ls and int(n_te) >= neg_ls:
             m_pos[int(p_te) - pos_ls + 1 :] = 0.0
             m_neg[int(n_te) - neg_ls + 1 :] = 0.0
+    elif str(neg_row.get("dpo_contrast") or "").startswith("same_outcome"):
+        p_spans = pos_row.get("think_spans") or []
+        n_spans = neg_row.get("think_spans") or []
+        if p_spans and n_spans:
+            pm_think = np.zeros_like(m_pos)
+            for a, b in p_spans:
+                pm_think[max(0, int(a) - pos_ls) : max(0, int(b) - pos_ls + 1)] = 1.0
+            nm_think = np.zeros_like(m_neg)
+            for a, b in n_spans:
+                nm_think[max(0, int(a) - neg_ls) : max(0, int(b) - neg_ls + 1)] = 1.0
+            if (m_pos * pm_think).sum() >= 1.0 and (m_neg * nm_think).sum() >= 1.0:
+                m_pos *= pm_think
+                m_neg *= nm_think
 
     # Zero exact shared completion prefix when prompts match
     if pos_ls == neg_ls and pos_ids[:pos_ls] == neg_ids[:neg_ls]:
