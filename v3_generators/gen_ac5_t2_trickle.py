@@ -1563,10 +1563,13 @@ def build_benchmark_13grams() -> set[tuple[str, ...]]:
 def _hash_test_files(td: Path) -> dict[str, str]:
     out = {}
     for p in sorted(td.rglob("*")):
-        if p.is_file():
-            rel = str(p.relative_to(td))
-            if rel.startswith("tests/") or Path(rel).name.startswith("test_"):
-                out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        if not p.is_file():
+            continue
+        if "__pycache__" in p.parts or ".pytest_cache" in p.parts or p.suffix in (".pyc", ".pyo"):
+            continue
+        rel = str(p.relative_to(td))
+        if rel.startswith("tests/") or Path(rel).name.startswith("test_"):
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
 
 
@@ -1943,7 +1946,7 @@ def self_test() -> None:
         bad_ok, _ = verify_b3_code(t, "def solve(**kw):\n    return 0.5\n")
         assert not bad_ok, f"B3 trivial guess passed {t['id']}!"
 
-    # 4. Verify Bucket 2 test-immutability blocks tampering with tests/!
+    # 4. Verify Bucket 2 test-immutability blocks tampering with tests/ AND ignores __pycache__ after pytest!
     t0_repo = REPO24_TASKS[0]
     with tempfile.TemporaryDirectory(prefix="st_b2_") as tds:
         td = Path(tds)
@@ -1953,6 +1956,8 @@ def self_test() -> None:
         test_rel = next(iter(th))
         obs, _, is_err, _ = _exec_repo_tool_hardened(td, "edit_file", {"path": test_rel, "old": "def ", "new": "def _"}, th)
         assert is_err and "forbidden" in obs, f"Test tampering was not blocked: {obs}"
+        _run_pytest(td, None)
+        assert _hash_test_files(td) == th, "Pytest bytecode cache falsely tripped _hash_test_files!"
 
     print(
         f"[gen_ac5_t2_trickle] SELF-TEST PASS in {time.perf_counter() - t0:.1f}s: "
