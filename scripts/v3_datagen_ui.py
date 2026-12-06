@@ -382,10 +382,45 @@ def _build_snapshot() -> dict[str, Any]:
     ring1_m = _scrape_ring_metrics(18091)
     ring2_m = _scrape_ring_metrics(18092)
 
+    ac5_rows = _read_jsonl(WORK / "v4_ac5_traces" / "ac5_t2_sft_winners.jsonl")
+    for r in ac5_rows:
+        meta = r.get("meta") or {}
+        wt = int(meta.get("completion_tokens") or 0)
+        mt = int(meta.get("median_pass_tokens") or wt)
+        mxt = int(meta.get("max_pass_tokens") or mt)
+        mv = int(meta.get("m_passes") or 1)
+        nt = int(meta.get("total_rollouts") or mv)
+        msgs = r.get("messages") or []
+        u_txt = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
+        src_lbl = str(r.get("source") or "ac5_t2")
+        source_counts[src_lbl] += 1
+        eff_counts["75"] += 1
+        items.append({
+            "id": r.get("id", "ac5"),
+            "source": src_lbl,
+            "effort": 75,
+            "track": "ac5_onpolicy_t2",
+            "probes": f"AC-5 T=2 m={mv}/{nt}",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": max(0, mxt - wt),
+            "compression": wt / max(1, mt),
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": [wt, mt, mxt] if mv >= 2 else [wt],
+            "verify": "exact_stress_and_property",
+            "finished_at": "",
+            "prompt_preview": u_txt[:360],
+        })
+
     merged_inflight: dict[str, Any] = {}
     for k, v in (live.get("in_flight") or {}).items():
         merged_inflight[f"[R1] {k}"] = dict(v)
-    for st_file in ("repo_live_status.json", "hard_direct_live_status.json", "cf_live_status.json", "dsh_hermes_live_status.json"):
+    for st_file in ("ac5_trickle_live_status.json", "repo_live_status.json", "hard_direct_live_status.json", "cf_live_status.json", "dsh_hermes_live_status.json"):
         sp = TRACE_DIR / st_file
         if sp.is_file():
             try:
