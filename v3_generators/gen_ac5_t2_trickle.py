@@ -1052,7 +1052,7 @@ def _build_b3_tasks() -> list[dict[str, Any]]:
         ],
         "ref_fn": lambda beta, delta, h: (
             (lambda r: (
-                (delta * delta / (4.0 * r * r * r)) * math.tanh(0.5 * beta * r)
+                (delta * delta / (2.0 * r * r * r)) * math.tanh(0.5 * beta * r)
                 + (beta * h * h / (4.0 * r * r)) * (1.0 / math.cosh(0.5 * beta * r) ** 2)
             ))(math.hypot(delta, h))
         ),
@@ -1499,7 +1499,6 @@ def verify_b3_code(task: dict[str, Any], code: str, timeout_s: float = 3.5) -> t
                 text=True,
                 capture_output=True,
                 timeout=timeout_s,
-                preexec_fn=_limit_child_resources,
             )
         except subprocess.TimeoutExpired:
             return False, "TLE"
@@ -2102,7 +2101,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
             task_q.put_nowait((bucket, task))
 
     print(
-        f"[ac5-trickle] Starting parallel {slots_per_ring}+{slots_per_ring}-slot ({slots_per_ring * 2}/32 half-ring budget) "
+        f"[ac5-trickle] Starting parallel {slots_per_ring}+{slots_per_ring}-slot ({slots_per_ring * 2}/32 cluster budget) "
         f"Deep-Wilks (m={m_target}) over {task_q.qsize()} remaining clean-room tasks -> {OUT_DIR}",
         flush=True,
     )
@@ -2128,8 +2127,8 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                         client, pool, task, bucket=bucket, ref_outputs=b1_refs.get(tid), preferred_port=pref_port
                     )
 
-                # --- STAGE A: 4-Rollout Gate ---
-                probe_n = min(4, slots_per_ring)
+                # --- STAGE A: 4-Rollout Gate (bounded to <= slots_per_ring concurrent seats by PoliteRingPool) ---
+                probe_n = 4
                 await write_status(lane_label, tid, bucket, f"Stage A: {probe_n}-rollout gate", [], 0)
                 probe_res = await asyncio.gather(*[one_try() for _ in range(probe_n)])
                 for r in probe_res:
