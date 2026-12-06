@@ -382,44 +382,121 @@ def _build_snapshot() -> dict[str, Any]:
     ring1_m = _scrape_ring_metrics(18091)
     ring2_m = _scrape_ring_metrics(18092)
 
-    ac5_rows = _read_jsonl(WORK / "v4_ac5_traces" / "ac5_t2_sft_winners.jsonl")
+    # Tag all Wave-1 archive items so Wave 2 vs Wave 1 toggle is 100% exact
+    for it in items:
+        it["wave"] = "v3"
+        vts = it.get("valid_toks") or []
+        it["is_summary_toks"] = bool(len(vts) == 3 and int(it.get("m_valid") or 1) > 3)
+
+    ac5_dir = WORK / "v4_ac5_traces"
+    ac5_status_p = ac5_dir / "live_status.json"
+    ac5_live: dict[str, Any] = {}
+    ac5_status_mtime = 0.0
+    if ac5_status_p.is_file():
+        try:
+            ac5_status_mtime = ac5_status_p.stat().st_mtime
+            ac5_live = json.loads(ac5_status_p.read_text(encoding="utf-8"))
+        except Exception:
+            ac5_live = {}
+
+    ac5_rows = _read_jsonl(ac5_dir / "ac5_t2_sft_winners.jsonl")
+    ac5_dpo_rows = _read_jsonl(ac5_dir / "ac5_t2_dpo_pairs.jsonl")
+    ac5_skip_rows = _read_jsonl(ac5_dir / "ac5_t2_skipped.jsonl")
+
+    ac5_win_toks: list[int] = []
+    ac5_med_toks: list[int] = []
+    ac5_m_vals: list[int] = []
+    ac5_ratios: list[float] = []
+    ac5_b_kept = Counter()
+    ac5_b_skip = Counter()
+    ac5_b_dpo = Counter()
+
+    for sr in ac5_skip_rows:
+        ac5_b_skip[str(sr.get("bucket") or "b1")] += 1
+    for dr in ac5_dpo_rows:
+        dsrc = str(dr.get("source") or "")
+        if "b2" in dsrc:
+            ac5_b_dpo["b2"] += 1
+        elif "b3" in dsrc:
+            ac5_b_dpo["b3"] += 1
+        else:
+            ac5_b_dpo["b1"] += 1
+
     for r in ac5_rows:
         meta = r.get("meta") or {}
+        bkt = str(r.get("bucket") or "b1")
+        ac5_b_kept[bkt] += 1
         wt = int(meta.get("completion_tokens") or 0)
-        mt = int(meta.get("median_pass_tokens") or wt)
+        mt = int(round(float(meta.get("median_pass_tokens") or wt)))
         mxt = int(meta.get("max_pass_tokens") or mt)
         mv = int(meta.get("m_passes") or 1)
         nt = int(meta.get("total_rollouts") or mv)
+        raw_vtoks = [int(x) for x in (meta.get("valid_toks") or []) if int(x) > 0]
+        is_sum = False
+        if raw_vtoks:
+            vtoks = sorted(raw_vtoks)
+        else:
+            vtoks = [wt, mt, mxt] if mv >= 2 else [wt]
+            is_sum = (mv > 3)
+        iqr_v = int(meta.get("iqr_pass_tokens") or (
+            (vtoks[int(0.75 * (len(vtoks) - 1))] - vtoks[int(0.25 * (len(vtoks) - 1))])
+            if len(vtoks) >= 4 else max(0, mxt - wt)
+        ))
+        cr = wt / max(1, mt)
+        ac5_win_toks.append(wt)
+        ac5_med_toks.append(mt)
+        ac5_m_vals.append(mv)
+        ac5_ratios.append(cr)
+
         msgs = r.get("messages") or []
         u_txt = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
-        src_lbl = str(r.get("source") or "ac5_t2")
+        src_lbl = str(r.get("source") or f"ac5_t2_{bkt}")
         source_counts[src_lbl] += 1
         eff_counts["75"] += 1
+        ver_lbl = "pytest_immutable_pub+hid" if bkt == "b2" else ("16pt_rtol_1e-8" if bkt == "b3" else "N>=50k_stress+prop")
         items.append({
-            "id": r.get("id", "ac5"),
+            "id": r.get("id", "ac5").replace("ac5_b1_ac5_b1_", "ac5_b1_").replace("ac5_b3_ac5_b3_", "ac5_b3_"),
+            "wave": "ac5",
             "source": src_lbl,
             "effort": 75,
             "track": "ac5_onpolicy_t2",
-            "probes": f"AC-5 T=2 m={mv}/{nt}",
+            "probes": f"AC-5 T=2 · {ver_lbl} · m={mv}/{nt}",
             "m_valid": mv,
             "rollouts": nt,
             "pass_rate": mv / max(1, nt),
             "win_tok": wt,
             "p10_tok": wt,
             "med_tok": mt,
-            "iqr_tok": max(0, mxt - wt),
-            "compression": wt / max(1, mt),
+            "iqr_tok": iqr_v,
+            "compression": cr,
             "est_q": 1.0 / (mv + 1),
             "p_bot5": 0.0,
-            "valid_toks": [wt, mt, mxt] if mv >= 2 else [wt],
-            "verify": "exact_stress_and_property",
-            "finished_at": "",
-            "prompt_preview": u_txt[:360],
+            "valid_toks": vtoks,
+            "is_summary_toks": is_sum,
+            "temp": float(meta.get("temp") or (0.65 if bkt == "b2" else 0.72)),
+            "verify": ver_lbl,
+            "finished_at": str(meta.get("finished_at") or ""),
+            "prompt_preview": u_txt[:420],
         })
 
+    ac5_processed = len(ac5_rows) + len(ac5_skip_rows)
+    ac5_total_tasks = 48
+    ac5_active = bool(ac5_status_mtime > 0 and (now - float(ac5_live.get("updated_epoch") or ac5_status_mtime)) < 900 and ac5_processed < ac5_total_tasks)
+    ac5_sft_p = ac5_dir / "ac5_t2_sft_winners.jsonl"
+    ac5_earliest = float(ac5_live.get("started_at") or 0.0)
+    if ac5_sft_p.is_file():
+        st_sft = ac5_sft_p.stat()
+        birth = getattr(st_sft, "st_birthtime", st_sft.st_mtime) - 540.0
+        ac5_earliest = min(ac5_earliest, birth) if ac5_earliest > 0 else birth
+    ac5_elapsed_s = max(1.0, (now - ac5_earliest)) if ac5_earliest > 0 else 0.0
+    ac5_rate_hr = (ac5_processed / (ac5_elapsed_s / 3600.0)) if (ac5_elapsed_s > 30.0 and ac5_processed > 0) else 0.0
+    ac5_rem = max(0, ac5_total_tasks - ac5_processed)
+    ac5_eta_hr = (ac5_rem / ac5_rate_hr) if ac5_rate_hr > 0.1 else None
+
     merged_inflight: dict[str, Any] = {}
-    for k, v in (live.get("in_flight") or {}).items():
-        merged_inflight[f"[R1] {k}"] = dict(v)
+    if status_p.is_file() and (now - status_p.stat().st_mtime) < 900:
+        for k, v in (live.get("in_flight") or {}).items():
+            merged_inflight[f"[R1] {k}"] = dict(v)
     for st_file in ("ac5_trickle_live_status.json", "repo_live_status.json", "hard_direct_live_status.json", "cf_live_status.json", "dsh_hermes_live_status.json"):
         sp = TRACE_DIR / st_file
         if sp.is_file():
@@ -430,16 +507,12 @@ def _build_snapshot() -> dict[str, Any]:
                         merged_inflight[k] = dict(v)
             except Exception:
                 pass
-    if ring2_m.get("ok") and ring2_m.get("running", 0) > 0 and not any("dsh" in k.lower() or "hermes" in k.lower() for k in merged_inflight):
-        merged_inflight["[R2] Ring 2 Live Eval / Inference"] = {
-            "kind": "ring2_active",
-            "effort": 75,
-            "phase": f"{ring2_m.get('running',0)}/16 R2 slots active (DSH+Hermes batch complete: {len(dsh_hermes_rows)}/52 banked)",
-            "m": len(dsh_hermes_rows),
-            "m_target": 52,
-            "rollouts": ring2_m.get("running", 0),
-            "valid_toks": sorted(int(r.get("completion_tokens") or 0) for r in dsh_hermes_rows[-12:] if r.get("completion_tokens")),
-        }
+
+    v3_total_sft = (
+        len(kept_rows) + len(cf_rows) + len(repo_rows) + len(odmh_rows)
+        + len(hdmh_rows) + len(dsh_hermes_rows) + len(sys_extra_rows) + len(long_rows)
+    )
+    v3_total_dpo = len(dpo_main) + len(cf_dpo) + len(odmh_dpo) + len(hdmh_dpo) + len(dsh_hermes_dpo) + len(sys_extra_dpo)
 
     return {
         "phase": live.get("phase", "idle"),
@@ -471,6 +544,33 @@ def _build_snapshot() -> dict[str, Any]:
         "source_counts": dict(source_counts),
         "in_flight": merged_inflight,
         "items": list(reversed(items)),
+        "ac5": {
+            "active": ac5_active,
+            "phase": "running" if ac5_active else ("complete" if ac5_processed >= ac5_total_tasks else "idle"),
+            "policy": ac5_live.get("policy", "adapter-candidate-5 (T=2, omega=0.0, effort=75)"),
+            "slots_per_ring": int(ac5_live.get("slots_per_ring") or 8),
+            "total_slot_budget": int(ac5_live.get("total_slot_budget") or 16),
+            "inflight_by_ring": ac5_live.get("inflight_by_ring") or {},
+            "external_est_by_ring": ac5_live.get("external_est_by_ring") or {},
+            "total_tasks": ac5_total_tasks,
+            "processed": ac5_processed,
+            "kept": len(ac5_rows),
+            "skipped": len(ac5_skip_rows),
+            "dpo_total": len(ac5_dpo_rows),
+            "b1_kept": ac5_b_kept["b1"], "b1_total": 12, "b1_skip": ac5_b_skip["b1"], "b1_dpo": ac5_b_dpo["b1"],
+            "b2_kept": ac5_b_kept["b2"], "b2_total": 24, "b2_skip": ac5_b_skip["b2"], "b2_dpo": ac5_b_dpo["b2"],
+            "b3_kept": ac5_b_kept["b3"], "b3_total": 12, "b3_skip": ac5_b_skip["b3"], "b3_dpo": ac5_b_dpo["b3"],
+            "elapsed_min": round(ac5_elapsed_s / 60.0, 1),
+            "rate_per_hr": round(ac5_rate_hr, 1),
+            "eta_hr": round(ac5_eta_hr, 2) if ac5_eta_hr is not None else None,
+            "avg_win_tok": round(statistics.mean(ac5_win_toks)) if ac5_win_toks else 0,
+            "avg_med_tok": round(statistics.mean(ac5_med_toks)) if ac5_med_toks else 0,
+            "avg_m": round(statistics.mean(ac5_m_vals), 1) if ac5_m_vals else 0.0,
+            "m_target": 16,
+            "avg_compression_pct": round((1.0 - statistics.mean(ac5_ratios)) * 100.0, 1) if ac5_ratios else 0.0,
+            "v3_archive_sft": v3_total_sft,
+            "v3_archive_dpo": v3_total_dpo,
+        },
         "macdaddy": {
             "ring1": ring1_m,
             "ring2": ring2_m,
@@ -480,7 +580,7 @@ def _build_snapshot() -> dict[str, Any]:
             "odmh_kept": len(odmh_rows), "odmh_target": 48, "odmh_dpo": len(odmh_dpo),
             "hdmh_kept": len(hdmh_rows), "hdmh_target": 32, "hdmh_dpo": len(hdmh_dpo),
             "long_kept": len(long_rows), "long_target": 18,
-            "dpo_total": len(dpo_main) + len(cf_dpo) + len(odmh_dpo) + len(hdmh_dpo) + len(dsh_hermes_dpo) + len(sys_extra_dpo),
+            "dpo_total": v3_total_dpo,
         },
     }
 
@@ -554,6 +654,11 @@ HTML = r"""<!doctype html>
     padding: 5px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
   }
   .filter-bar button:hover { border-color: var(--accent); background: #1c273b; }
+  .wave-btn {
+    background: var(--card); color: var(--muted); border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 11px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .wave-btn.active { background: rgba(88,166,255,0.18); color: #fff; border-color: var(--accent); }
   svg { width: 100%; height: auto; display: block; }
   .preview { background: #080b11; border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
              font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #9fb1cc; white-space: pre-wrap; max-height: 110px; overflow-y: auto; margin-top: 8px; }
@@ -562,32 +667,35 @@ HTML = r"""<!doctype html>
 <body>
 <header>
   <div>
-    <h1>v3 Platinum Order-Statistics Data-Gen Studio</h1>
-    <div style="font-size:11px;color:var(--muted);margin-top:2px;">
-      Pure Stock T=1 (Dual Ring via StarGate) &middot; Distribution-Free Bottom-5% Wilks Selection (temp=1.0, hard cap &le;10k tok)
+    <h1 id="hdr-title">DS4.1 Loop Order-Statistics Data-Gen Studio</h1>
+    <div id="hdr-sub" style="font-size:11px;color:var(--muted);margin-top:2px;">
+      On-Policy AC-5 (T=2, &omega;=0.0, effort=75) &middot; Half-Ring 8+8 Slots (&le;14/16 StarGate Auto-Yield) &middot; Two-Stage Deep Wilks (m=16)
     </div>
   </div>
-  <div style="display:flex;gap:10px;align-items:center;">
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <button class="wave-btn active" id="wbtn-ac5" onclick="setWave('ac5')">Wave 2: AC-5 T=2 (Live)</button>
+    <button class="wave-btn" id="wbtn-v3" onclick="setWave('v3')">Wave 1 Archive: Stock T=1</button>
+    <button class="wave-btn" id="wbtn-all" onclick="setWave('all')">All Waves</button>
     <span class="pill" id="phase-pill"><span class="dot"></span><span id="phase-txt">Loading...</span></span>
   </div>
 </header>
 
 <div class="wrap">
   <div class="kpis">
-    <div class="kpi"><div class="k">Certified Kept</div><div class="v" id="k-kept">0 / 500</div><div class="s" id="k-ret">Ret Think: 0 / 150</div></div>
-    <div class="kpi"><div class="k">Speed &amp; ETA</div><div class="v" id="k-eta">—</div><div class="s" id="k-rate">0.0 prob/hr · 0m elapsed</div></div>
+    <div class="kpi"><div class="k" id="kl-kept">Certified Kept</div><div class="v" id="k-kept">0 / 48</div><div class="s" id="k-ret">Processed: 0 / 48</div></div>
+    <div class="kpi"><div class="k">Speed &amp; ETA</div><div class="v" id="k-eta">—</div><div class="s" id="k-rate">0.0 tasks/hr · 0m elapsed</div></div>
     <div class="kpi"><div class="k">Mean Compression</div><div class="v" style="color:var(--green);" id="k-comp">—</div><div class="s" id="k-toks">Win 0t vs Med 0t</div></div>
-    <div class="kpi"><div class="k">Avg Valid Passes (m)</div><div class="v" style="color:var(--cyan);" id="k-m">—</div><div class="s" id="k-q">Target m=25 (E[q]=3.8%)</div></div>
-    <div class="kpi"><div class="k">Effort Mix</div><div class="v" style="font-size:14px;" id="k-eff">—</div><div class="s" id="k-drop">Fail: 0 · Easy Slop: 0</div></div>
+    <div class="kpi"><div class="k">Avg Valid Passes (m)</div><div class="v" style="color:var(--cyan);" id="k-m">—</div><div class="s" id="k-q">Target m=16 (E[q]=5.9%)</div></div>
+    <div class="kpi"><div class="k" id="kl-eff">Half-Ring Load &amp; Guard</div><div class="v" style="font-size:14px;" id="k-eff">—</div><div class="s" id="k-drop">StarGate ≥2 free slots/ring</div></div>
   </div>
 
   <div class="card">
-    <h2><span>Dual-Ring MacDaddy Pipelines (100% On-Policy Stock T=1 · 2 StarGate Slots Free / Ring)</span><span id="md-rings" style="color:var(--green);">—</span></h2>
+    <h2><span id="md-title">AC-5 T=2 Clean-Room Buckets (0 Benchmark 13-Gram Overlap · Effort=75 Strict)</span><span id="md-rings" style="color:var(--green);">—</span></h2>
     <div class="kpis" style="margin-bottom:0;" id="md-kpis"></div>
   </div>
 
   <div class="card">
-    <h2><span>Overall Ring 1 Progress</span><span id="p-pct" style="color:var(--accent);">0%</span></h2>
+    <h2><span id="p-title">Overall AC-5 T=2 Wave Progress</span><span id="p-pct" style="color:var(--accent);">0%</span></h2>
     <div class="prog-wrap"><div class="prog-bar" id="p-bar"></div></div>
   </div>
 
@@ -662,11 +770,23 @@ let selectedId = null;
 let lastData = null;
 let sortKey = "newest";
 let sortDir = -1; // -1 = desc, +1 = asc
+let waveMode = "ac5"; // "ac5" | "v3" | "all"
 let sourceFilter = "__ALL__";
 let effortFilter = "__ALL__";
 let searchFilter = "";
 
-const AGENTIC_SOURCES = new Set(["v3_dsh_agent", "v3_hermes_agent", "v3_multifile_repo_agent"]);
+const AGENTIC_SOURCES = new Set(["v3_dsh_agent", "v3_hermes_agent", "v3_multifile_repo_agent", "ac5_t2_b2"]);
+
+function setWave(w) {
+  waveMode = w;
+  selectedId = null;
+  sourceFilter = "__ALL__";
+  for (const id of ["ac5", "v3", "all"]) {
+    const b = document.getElementById("wbtn-" + id);
+    if (b) b.classList.toggle("active", id === w);
+  }
+  if (lastData) render(lastData);
+}
 
 function onFilterChange() {
   const sf = document.getElementById("source-filter");
@@ -723,8 +843,13 @@ function syncSourceDropdown(items) {
   sf.value = sourceFilter;
 }
 
+function getWaveItems(items) {
+  if (waveMode === "all") return items;
+  return items.filter(it => (it.wave || "v3") === waveMode);
+}
+
 function getFilteredItems(items) {
-  return items.filter(it => {
+  return getWaveItems(items).filter(it => {
     if (sourceFilter === "__AGENTIC__") {
       if (!AGENTIC_SOURCES.has(it.source)) return false;
     } else if (sourceFilter !== "__ALL__" && it.source !== sourceFilter) {
@@ -808,7 +933,15 @@ function drawHistogram(item) {
   out += `<text x="${Math.min(W-48, mx+4)}" y="${pt+9}" fill="#d29922" font-size="10.5" font-weight="700">Med ${medV}t</text>`;
   out += `<line x1="${wx}" y1="${pt-6}" x2="${wx}" y2="${pt+ph}" stroke="#3fb950" stroke-width="2.2"/>`;
   out += `<text x="${Math.max(pl+4, wx+4)}" y="${pt-8}" fill="#3fb950" font-size="10.5" font-weight="800">Winner ${winV}t</text>`;
-  out += `<text x="${pl+pw/2}" y="${H-4}" fill="#8b9bb4" font-size="10.5" text-anchor="middle">Valid Passing Completion Tokens (n=${vals.length} independent passes at temp=1.0)</text>`;
+  let xFoot = `Valid Passing Completion Tokens (n=${vals.length} independent passes)`;
+  if (item.is_summary_toks) {
+    xFoot = `Summary quantiles [min, median, max] shown (m=${item.m_valid} valid passes; full array recorded on subsequent rows)`;
+  } else if (item.wave === "ac5") {
+    xFoot = `Valid Passing Completion Tokens (n=${vals.length} independent AC-5 T=2 passes · temp=${item.temp || 0.72}, effort=75)`;
+  } else if (item.is_inflight) {
+    xFoot = `Live Partial Passing Tokens So Far (n=${vals.length} / ${item.m_target || 16} target passes · AC-5 T=2, effort=75)`;
+  }
+  out += `<text x="${pl+pw/2}" y="${H-4}" fill="#8b9bb4" font-size="10.2" text-anchor="middle">${xFoot}</text>`;
   svg.innerHTML = out;
 }
 
@@ -888,44 +1021,108 @@ function drawCompDist(items) {
 
 function render(d) {
   lastData = d;
-  const isRetPhase = (d.phase === "stock_thinking_ret" && d.kept === 0);
-  document.getElementById("phase-txt").textContent = `${d.phase} · ${d.url} (c=${d.concurrency}, m=${d.m_target})`;
-  document.getElementById("k-kept").textContent = isRetPhase ? `${d.ret_kept} / ${d.ret_target} ret` : `${d.kept} / ${d.target_kept}`;
-  document.getElementById("k-ret").textContent = isRetPhase ? `Phase 1: Stock Thinking Retention (Phase 2: 0 / ${d.target_kept})` : `Stock Thinking Ret: ${d.ret_kept} / ${d.ret_target}`;
-  document.getElementById("k-eta").textContent = d.eta_hr !== null ? `~${d.eta_hr}h left` : (isRetPhase ? (d.ret_eta_min !== null ? `~${d.ret_eta_min}m to Ph2` : "Phase 1...") : "Estimating...");
-  document.getElementById("k-rate").textContent = isRetPhase ? `${d.ret_kept} ret rows · ${d.elapsed_min}m elapsed` : `${d.rate_per_hr} prob/hr · ${d.elapsed_min}m elapsed`;
-  document.getElementById("k-comp").textContent = d.kept ? `-${d.avg_compression_pct}%` : (isRetPhase ? `${d.ret_med_tok}t med` : "—");
-  document.getElementById("k-toks").textContent = d.kept ? `Avg Win ${d.avg_win_tok}t vs Med ${d.avg_med_tok}t` : `Phase 1 Stock Thinking median length`;
-  document.getElementById("k-m").textContent = d.kept ? `${d.avg_m} / ${d.m_target}` : (isRetPhase ? `Ph1 (${d.ret_kept}/${d.ret_target})` : "—");
-  const eq = d.avg_m > 0 ? (100 / (d.avg_m + 1)).toFixed(1) : "3.8";
-  document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eq}% (cap ≤${d.max_keep_tokens}t)`;
-  const effSrc = isRetPhase ? (d.ret_eff_counts || {}) : (d.eff_counts || {});
-  const eStr = [15,25,50,75].map(e => `e${e}:${effSrc[String(e)]||0}`).join(" · ");
-  document.getElementById("k-eff").textContent = eStr;
-  document.getElementById("k-drop").textContent = `Fail: ${d.failed} · Easy Slop Dropped: ${d.easy_slop}`;
-
-  const pct = isRetPhase
-    ? Math.min(100, Math.round((d.ret_kept / Math.max(1, d.ret_target)) * 100))
-    : Math.min(100, Math.round((d.kept / Math.max(1, d.target_kept)) * 100));
-  document.getElementById("p-pct").textContent = isRetPhase
-    ? `Phase 1 (Stock Thinking Retention): ${pct}% (${d.ret_kept}/${d.ret_target}) — Hard Order-Stats start next!`
-    : `Phase 2 (Hard Order-Stats): ${pct}% (${d.kept}/${d.target_kept})`;
-  document.getElementById("p-bar").style.width = pct + "%";
-
+  const ac5 = d.ac5 || {};
   const md = d.macdaddy || {};
   const r1 = md.ring1 || {}, r2 = md.ring2 || {};
+  const isAc5View = (waveMode === "ac5");
+  const isRetPhase = (!isAc5View && d.phase === "stock_thinking_ret" && d.kept === 0);
+
+  document.getElementById("wbtn-ac5").textContent = `Wave 2: AC-5 T=2 (${ac5.kept ?? 0}/${ac5.total_tasks ?? 48})`;
+  document.getElementById("wbtn-v3").textContent = `Wave 1 Archive: Stock T=1 (${ac5.v3_archive_sft ?? 722})`;
+
   document.getElementById("md-rings").textContent =
     `Ring 1 (:18091) ${r1.running ?? 0}/16 run (${r1.waiting ?? 0} wait · ${r1.kv_pct ?? 0}% KV)  |  Ring 2 (:18092) ${r2.running ?? 0}/16 run (${r2.waiting ?? 0} wait · ${r2.kv_pct ?? 0}% KV · ${((r2.gen_tok||0)/1000).toFixed(0)}k gen tok)`;
-  document.getElementById("md-kpis").innerHTML = `
-    <div class="kpi"><div class="k">Ring 1 · C11/C++20/Rust/TS/LC</div><div class="v" style="color:var(--accent);">${d.kept} / ${d.target_kept}</div><div class="s">Wilks m=20 · pure e=75 · conc=10/16</div></div>
-    <div class="kpi"><div class="k">Ring 2 · DSH + Hermes Agents</div><div class="v" style="color:var(--green);">${md.dsh_hermes_kept ?? 0} / ${md.dsh_hermes_target ?? 52}</div><div class="s">Wilks m=12 · 0 err · ${md.dsh_hermes_dpo ?? 0} DPO</div></div>
-    <div class="kpi"><div class="k">Ring 2 · Codeforces stdin/stdout</div><div class="v" style="color:var(--purple);">${md.cf_kept ?? 0} / ${md.cf_target ?? 80}</div><div class="s">Wilks+ m=10 · ${md.cf_dpo ?? 0} DPO</div></div>
-    <div class="kpi"><div class="k">Ring 2 · Multi-File Repo Agents</div><div class="v" style="color:var(--green);">${md.repo_kept ?? 0} / ${md.repo_target ?? 24}</div><div class="s">DONE · 0 tool err · 0 Agentic19 overlap</div></div>
-    <div class="kpi"><div class="k">Direct Multi-Hop &amp; Total DPO</div><div class="v" style="color:var(--cyan);">${(md.hdmh_kept ?? 0) + (md.odmh_kept ?? 0)} / 80</div><div class="s">Total DPO pairs: <b>${md.dpo_total ?? 0}</b></div></div>
-  `;
+
+  if (isAc5View) {
+    const inf1 = (ac5.inflight_by_ring || {})["18091"] ?? 0;
+    const inf2 = (ac5.inflight_by_ring || {})["18092"] ?? 0;
+    const ext1 = (ac5.external_est_by_ring || {})["18091"] ?? Math.max(0, (r1.running ?? 0) - inf1);
+    const ext2 = (ac5.external_est_by_ring || {})["18092"] ?? Math.max(0, (r2.running ?? 0) - inf2);
+    const spr = ac5.slots_per_ring ?? 8;
+
+    document.getElementById("hdr-title").textContent = "DS4.1 On-Policy T=2 (AC-5) Deep-Wilks Data-Gen Studio";
+    document.getElementById("hdr-sub").textContent =
+      `Policy: ${ac5.policy || "AC-5 T=2"} · Parallel ${spr}+${spr} Half-Ring Lanes (≤14/16 StarGate Auto-Yield) · Two-Stage Deep Wilks (m=${ac5.m_target || 16})`;
+    document.getElementById("phase-txt").textContent =
+      `${ac5.phase || "running"} · :18091+:18092 (${inf1}+${inf2} / ${spr*2} gen slots, m=${ac5.m_target || 16})`;
+
+    document.getElementById("kl-kept").textContent = "AC-5 T=2 Certified";
+    document.getElementById("k-kept").textContent = `${ac5.kept ?? 0} / ${ac5.total_tasks ?? 48}`;
+    document.getElementById("k-ret").textContent =
+      `Processed: ${ac5.processed ?? 0}/${ac5.total_tasks ?? 48} · Skipped: ${ac5.skipped ?? 0} · DPO: ${ac5.dpo_total ?? 0}`;
+
+    document.getElementById("k-eta").textContent =
+      ac5.eta_hr !== null && ac5.eta_hr !== undefined ? `~${ac5.eta_hr}h left` : (ac5.phase === "complete" ? "Done" : "Estimating...");
+    document.getElementById("k-rate").textContent = `${ac5.rate_per_hr ?? 0} tasks/hr · ${ac5.elapsed_min ?? 0}m elapsed`;
+
+    document.getElementById("k-comp").textContent = ac5.kept ? `-${ac5.avg_compression_pct}%` : "—";
+    document.getElementById("k-toks").textContent = ac5.kept
+      ? `Avg Win ${ac5.avg_win_tok}t vs Med ${ac5.avg_med_tok}t`
+      : "Waiting for first AC-5 winner...";
+
+    document.getElementById("k-m").textContent = ac5.kept ? `${ac5.avg_m} / ${ac5.m_target ?? 16}` : `— / ${ac5.m_target ?? 16}`;
+    const eqAc5 = ac5.avg_m > 0 ? (100 / (ac5.avg_m + 1)).toFixed(1) : "5.9";
+    document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eqAc5}% (strict e=75, max 24 tries)`;
+
+    document.getElementById("kl-eff").textContent = "Half-Ring Load & Guard";
+    document.getElementById("k-eff").textContent = `R1: ${inf1}/${spr} · R2: ${inf2}/${spr}`;
+    document.getElementById("k-drop").textContent =
+      `StarGate ext: R1=${ext1}, R2=${ext2} (≥2 free/ring enforced)`;
+
+    const pctAc5 = Math.min(100, Math.round(((ac5.processed ?? 0) / Math.max(1, ac5.total_tasks ?? 48)) * 100));
+    document.getElementById("p-title").textContent = "Overall AC-5 T=2 Clean-Room Wave Progress";
+    document.getElementById("p-pct").textContent =
+      `Wave 2 (AC-5 On-Policy T=2): ${pctAc5}% (${ac5.processed ?? 0}/${ac5.total_tasks ?? 48} tasks · ${ac5.kept ?? 0} winners, ${ac5.skipped ?? 0} gated)`;
+    document.getElementById("p-bar").style.width = pctAc5 + "%";
+
+    document.getElementById("md-title").textContent =
+      "AC-5 T=2 Clean-Room Frontier Buckets (0 Benchmark 13-Gram Overlap · Effort=75 Strict)";
+    document.getElementById("md-kpis").innerHTML = `
+      <div class="kpi"><div class="k">Bucket 1 · AtCoder Hard (N≥50k)</div><div class="v" style="color:var(--accent);">${ac5.b1_kept ?? 0} / ${ac5.b1_total ?? 12}</div><div class="s">TLE stress + prop · ${ac5.b1_skip ?? 0} skip · ${ac5.b1_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">Bucket 2 · Immutable &lt;DSML&gt; Repos</div><div class="v" style="color:var(--green);">${ac5.b2_kept ?? 0} / ${ac5.b2_total ?? 24}</div><div class="s">SHA-256 tests · causal gate · ${ac5.b2_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">Bucket 3 · Graduate Science</div><div class="v" style="color:var(--purple);">${ac5.b3_kept ?? 0} / ${ac5.b3_total ?? 12}</div><div class="s">16-pt rtol=1e-8 · ${ac5.b3_skip ?? 0} skip · ${ac5.b3_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">AC-5 &lt;think&gt;-Masked DPO Bank</div><div class="v" style="color:var(--cyan);">${ac5.dpo_total ?? 0}</div><div class="s">B1 ≥1800t floor · B3 ≥900t floor</div></div>
+      <div class="kpi"><div class="k">Wave 1 Stock T=1 Archive</div><div class="v" style="color:var(--muted);">${ac5.v3_archive_sft ?? 722}</div><div class="s">${ac5.v3_archive_dpo ?? 653} archive DPO (switch wave above)</div></div>
+    `;
+  } else {
+    document.getElementById("hdr-title").textContent = waveMode === "all"
+      ? "DS4.1 Combined Waves (v3 Stock T=1 + v4 AC-5 T=2) Data-Gen Studio"
+      : "Wave 1 Archive · v3 Pure Stock T=1 Order-Statistics Studio";
+    document.getElementById("hdr-sub").textContent =
+      "Completed Wave 1 Stock T=1 Archive (500 C/C++/Rust/LC + 50 DSH/Hermes + 44 CF + 24 Repo + 80 Direct + 653 DPO)";
+    document.getElementById("phase-txt").textContent = `archive complete · Wave 1 Stock T=1 (m=20)`;
+
+    document.getElementById("kl-kept").textContent = "Wave 1 Certified Kept";
+    document.getElementById("k-kept").textContent = `${d.kept} / ${d.target_kept}`;
+    document.getElementById("k-ret").textContent = `Stock Thinking Ret: ${d.ret_kept} / ${d.ret_target}`;
+    document.getElementById("k-eta").textContent = "Archive Done";
+    document.getElementById("k-rate").textContent = `${ac5.v3_archive_sft ?? 722} total Wave-1 SFT rows`;
+    document.getElementById("k-comp").textContent = d.kept ? `-${d.avg_compression_pct}%` : "—";
+    document.getElementById("k-toks").textContent = `Avg Win ${d.avg_win_tok}t vs Med ${d.avg_med_tok}t`;
+    document.getElementById("k-m").textContent = `${d.avg_m} / 20`;
+    const eq = d.avg_m > 0 ? (100 / (d.avg_m + 1)).toFixed(1) : "4.8";
+    document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eq}% (cap ≤${d.max_keep_tokens}t)`;
+    document.getElementById("kl-eff").textContent = "Effort Mix";
+    const effSrc = d.eff_counts || {};
+    document.getElementById("k-eff").textContent = [15,25,50,75].map(e => `e${e}:${effSrc[String(e)]||0}`).join(" · ");
+    document.getElementById("k-drop").textContent = `Fail: ${d.failed} · Easy Slop Dropped: ${d.easy_slop}`;
+
+    document.getElementById("p-title").textContent = "Wave 1 Archive Progress";
+    document.getElementById("p-pct").textContent = `Wave 1 (Stock T=1 Order-Stats): 100% (${d.kept}/${d.target_kept})`;
+    document.getElementById("p-bar").style.width = "100%";
+
+    document.getElementById("md-title").textContent = "Wave 1 Archive · Stock T=1 Pipelines";
+    document.getElementById("md-kpis").innerHTML = `
+      <div class="kpi"><div class="k">Ring 1 · C11/C++20/Rust/TS/LC</div><div class="v" style="color:var(--accent);">${d.kept} / ${d.target_kept}</div><div class="s">Wilks m=20 · pure e=75 · conc=10/16</div></div>
+      <div class="kpi"><div class="k">Ring 2 · DSH + Hermes Agents</div><div class="v" style="color:var(--green);">${md.dsh_hermes_kept ?? 0} / ${md.dsh_hermes_target ?? 52}</div><div class="s">Wilks m=12 · 0 err · ${md.dsh_hermes_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">Ring 2 · Codeforces stdin/stdout</div><div class="v" style="color:var(--purple);">${md.cf_kept ?? 0} / ${md.cf_target ?? 80}</div><div class="s">Wilks+ m=10 · ${md.cf_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">Ring 2 · Multi-File Repo Agents</div><div class="v" style="color:var(--green);">${md.repo_kept ?? 0} / ${md.repo_target ?? 24}</div><div class="s">DONE · 0 tool err · 0 Agentic19 overlap</div></div>
+      <div class="kpi"><div class="k">Direct Multi-Hop &amp; Total DPO</div><div class="v" style="color:var(--cyan);">${(md.hdmh_kept ?? 0) + (md.odmh_kept ?? 0)} / 80</div><div class="s">Total DPO pairs: <b>${md.dpo_total ?? 0}</b></div></div>
+    `;
+  }
 
   const ifEntries = Object.entries(d.in_flight || {});
-  document.getElementById("if-cnt").textContent = isRetPhase ? `Phase 1 active (${d.ret_kept}/${d.ret_target})` : `${ifEntries.length} active`;
+  document.getElementById("if-cnt").textContent = `${ifEntries.length} active`;
   document.getElementById("inflight-box").innerHTML = ifEntries.length ? ifEntries.map(([id, st]) => {
     const toks = st.valid_toks || [];
     const best = toks.length ? ` · min ${toks[0]}t` : "";
@@ -936,9 +1133,9 @@ function render(d) {
       <div class="if-sub"><span class="badge e${st.effort}">e=${st.effort}</span> ${st.phase} · <b>m=${st.m}/${st.m_target}</b> (N=${st.rollouts})${best} · ${st.kind}</div>
       <div class="prog-wrap" style="height:5px;margin-top:6px;"><div class="prog-bar" style="width:${ipct}%;"></div></div>
     </div>`;
-  }).join("") : `<div style="color:var(--muted);font-size:12px;">${isRetPhase ? `Phase 1 active on BOTH DGX Spark rings via StarGate (${d.ret_kept} / ${d.ret_target} Stock Thinking retention rows complete). Live m/25 hard order-statistics cards will automatically populate here in ~${d.ret_eta_min || 3} min!` : "No active problems in flight."}</div>`;
+  }).join("") : `<div style="color:var(--muted);font-size:12px;">No active problems in flight.</div>`;
 
-  syncSourceDropdown(d.items);
+  syncSourceDropdown(getWaveItems(d.items));
   const filteredItems = getFilteredItems(d.items);
   const isFiltered = (sourceFilter !== "__ALL__" || effortFilter !== "__ALL__" || searchFilter !== "");
   const resetBtn = document.getElementById("reset-filters");
@@ -988,9 +1185,10 @@ function render(d) {
       if (sortKey === "source") return sortDir * a.source.localeCompare(b.source);
       return sortDir * ((a[sortKey] ?? 0) - (b[sortKey] ?? 0));
     });
+    const waveItems = getWaveItems(d.items);
     document.getElementById("tbl-cnt").textContent = isFiltered
-      ? `${filteredItems.length} / ${d.items.length} certified (filtered)`
-      : `${d.items.length} certified`;
+      ? `${filteredItems.length} / ${waveItems.length} certified (filtered)`
+      : `${waveItems.length} certified (${waveMode === "ac5" ? "Wave 2 AC-5 T=2" : (waveMode === "v3" ? "Wave 1 Archive" : "All Waves")})`;
     document.getElementById("tbody").innerHTML = enriched.map(it => {
       const errPct = Math.round(it.err_rate * 100);
       const errCol = errPct >= 50 ? "#f85149" : (errPct >= 20 ? "#d29922" : "var(--muted)");
@@ -1021,16 +1219,15 @@ function render(d) {
     if (!chosen && d.in_flight && d.in_flight[selectedId]) {
       const inf = d.in_flight[selectedId];
       const ivt = [...(inf.valid_toks || [])].sort((a,b) => a - b);
-      chosen = {id: selectedId, effort: inf.effort, m_valid: inf.m, valid_toks: ivt, win_tok: ivt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts})`};
+      chosen = {id: selectedId, effort: inf.effort, m_valid: inf.m, m_target: inf.m_target, is_inflight: true, valid_toks: ivt, win_tok: ivt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts})`};
     }
   }
   if (!chosen && filteredItems.length) chosen = filteredItems[0];
-  if (!chosen && d.items.length) chosen = d.items[0];
   if (!chosen && !isRetPhase && ifEntries.length) {
     const sortedInf = [...ifEntries].sort((a,b) => (b[1].valid_toks||[]).length - (a[1].valid_toks||[]).length);
     const [topId, inf] = sortedInf[0];
     const vt = [...(inf.valid_toks || [])].sort((a,b) => a - b);
-    chosen = {id: topId, effort: inf.effort, m_valid: inf.m, valid_toks: vt, win_tok: vt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts}) · Click any In-Flight card above to switch.`};
+    chosen = {id: topId, effort: inf.effort, m_valid: inf.m, m_target: inf.m_target, is_inflight: true, valid_toks: vt, win_tok: vt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts}) · Click any In-Flight card above to switch.`};
   }
   if (!chosen && isRetPhase && (d.ret_toks || []).length) {
     const sorted = [...d.ret_toks].sort((a,b) => a - b);

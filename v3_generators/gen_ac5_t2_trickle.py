@@ -1766,7 +1766,7 @@ async def sample_repo_episode(
     pool: PoliteRingPool,
     task: dict[str, Any],
     preferred_port: int,
-    max_turns: int = 12,
+    max_turns: int = 14,
 ) -> dict[str, Any] | None:
     with tempfile.TemporaryDirectory(prefix=f"ac5_b2_{task['task_id']}_") as tds:
         td = Path(tds)
@@ -1784,8 +1784,9 @@ async def sample_repo_episode(
         total_tok = 0
         edit_calls = 0
         tool_errors = 0
-        last_edit_turn = -1
-        last_clean_test_turn = -1
+        op_seq = 0
+        last_edit_seq = -1
+        last_clean_test_seq = -1
 
         for turn in range(max_turns):
             payload = {
@@ -1795,8 +1796,7 @@ async def sample_repo_episode(
                 "tool_choice": "auto",
                 "temperature": 0.65,
                 "top_p": 0.95,
-                "max_tokens": 8192,
-                "reasoning_effort": "high",
+                "max_tokens": 6144,
                 "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
             }
             d = await pool.post_chat(client, payload, preferred_port=preferred_port)
@@ -1804,7 +1804,15 @@ async def sample_repo_episode(
                 return None
             ch = (d.get("choices") or [{}])[0]
             if ch.get("finish_reason") not in ("stop", "tool_calls"):
-                return None
+                return {
+                    "passed": False,
+                    "reason": f"finish_reason_{ch.get('finish_reason')}",
+                    "completion_tokens": total_tok,
+                    "turns": turn + 1,
+                    "edit_calls": edit_calls,
+                    "tool_errors": tool_errors,
+                    "messages": msgs,
+                }
             msg = ch.get("message") or {}
             content = str(msg.get("content") or "")
             reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
@@ -1812,15 +1820,20 @@ async def sample_repo_episode(
             total_tok += int((d.get("usage") or {}).get("completion_tokens") or 0)
 
             if not tcalls:
-                msgs.append({"role": "assistant", "content": content, "reasoning_content": reasoning})
+                asst_stop: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    asst_stop["reasoning_content"] = reasoning
+                msgs.append(asst_stop)
                 tampered = _hash_test_files(td) != test_hashes
-                causal_ok = edit_calls > 0 and last_clean_test_turn > last_edit_turn and not tampered
+                causal_ok = edit_calls > 0 and last_clean_test_seq > last_edit_seq and not tampered
                 ok_hid = False
                 if causal_ok:
+                    ok_pub, _ = await asyncio.to_thread(_run_pytest, td, None)
                     ok_hid, _ = await asyncio.to_thread(_run_pytest, td, task["hidden_tests"])
+                    ok_hid = bool(ok_pub and ok_hid)
                 return {
                     "passed": bool(causal_ok and ok_hid and content.strip()),
-                    "reason": "ok" if (causal_ok and ok_hid) else "failed_or_unverified_stop",
+                    "reason": "ok" if (causal_ok and ok_hid and content.strip()) else "failed_or_unverified_stop",
                     "completion_tokens": total_tok,
                     "turns": turn + 1,
                     "edit_calls": edit_calls,
@@ -1828,16 +1841,18 @@ async def sample_repo_episode(
                     "messages": msgs,
                 }
 
-            msgs.append({
+            asst_tc: dict[str, Any] = {
                 "role": "assistant",
                 "content": content,
-                "reasoning_content": reasoning,
                 "tool_calls": tcalls,
-            })
+            }
+            if reasoning:
+                asst_tc["reasoning_content"] = reasoning
+            msgs.append(asst_tc)
             finished = False
-            turn_had_edit = False
             for tc in tcalls:
-                fn = (tc.get("function") or {}).get("name") or ""
+                op_seq += 1
+                fn = str((tc.get("function") or {}).get("name") or "")
                 raw_args = (tc.get("function") or {}).get("arguments") or "{}"
                 try:
                     parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
@@ -1845,28 +1860,28 @@ async def sample_repo_episode(
                         raise ValueError("not dict")
                 except Exception:
                     tool_errors += 1
-                    msgs.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{turn}"), "content": "ERROR: invalid JSON arguments"})
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{op_seq}"), "name": fn or "unknown", "content": "ERROR: invalid JSON arguments"})
                     continue
                 if fn == "edit_file":
                     edit_calls += 1
-                    turn_had_edit = True
-                    last_edit_turn = turn
+                    last_edit_seq = op_seq
                 obs, is_fin, is_err, is_clean_pass = await asyncio.to_thread(_exec_repo_tool_hardened, td, fn, parsed, test_hashes)
                 if is_err:
                     tool_errors += 1
-                if is_clean_pass and not turn_had_edit:
-                    last_clean_test_turn = turn
+                if is_clean_pass:
+                    last_clean_test_seq = op_seq
                 if is_fin:
                     finished = True
                 msgs.append({
                     "role": "tool",
-                    "tool_call_id": tc.get("id", f"call_{turn}"),
+                    "tool_call_id": tc.get("id", f"call_{op_seq}"),
+                    "name": fn,
                     "content": obs[:12000],
                 })
 
             if finished:
                 tampered = _hash_test_files(td) != test_hashes
-                causal_ok = edit_calls > 0 and last_clean_test_turn > last_edit_turn and not tampered
+                causal_ok = edit_calls > 0 and last_clean_test_seq > last_edit_seq and not tampered
                 ok_pub, _ = await asyncio.to_thread(_run_pytest, td, None)
                 ok_hid, _ = await asyncio.to_thread(_run_pytest, td, task["hidden_tests"])
                 ok_all = bool(causal_ok and ok_pub and ok_hid)
@@ -1879,7 +1894,15 @@ async def sample_repo_episode(
                     "tool_errors": tool_errors,
                     "messages": msgs,
                 }
-        return None
+        return {
+            "passed": False,
+            "reason": "max_turns_exhausted",
+            "completion_tokens": total_tok,
+            "turns": max_turns,
+            "edit_calls": edit_calls,
+            "tool_errors": tool_errors,
+            "messages": msgs,
+        }
 
 
 def self_test() -> None:
@@ -1975,20 +1998,46 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
     status_path = OUT_DIR / "live_status.json"
 
     done_ids: set[str] = set()
-    for p in (sft_path, skip_path):
-        if p.is_file():
-            for ln in p.read_text(encoding="utf-8").splitlines():
-                if ln.strip():
-                    done_ids.add(json.loads(ln).get("task_id", ""))
+    n_sft_existing = 0
+    n_skip_existing = 0
+    n_dpo_existing = 0
+    if sft_path.is_file():
+        for ln in sft_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                n_sft_existing += 1
+                done_ids.add(json.loads(ln).get("task_id", ""))
+    if skip_path.is_file():
+        for ln in skip_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                n_skip_existing += 1
+                done_ids.add(json.loads(ln).get("task_id", ""))
+    if dpo_path.is_file():
+        n_dpo_existing = sum(1 for ln in dpo_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+
+    prev_started = time.time()
+    if status_path.is_file():
+        try:
+            prev_doc = json.loads(status_path.read_text(encoding="utf-8"))
+            if prev_doc.get("started_at"):
+                prev_started = float(prev_doc["started_at"])
+        except Exception:
+            pass
 
     pool = PoliteRingPool(ports=(18091, 18092), slots_per_ring=slots_per_ring, max_ring_active=14)
-    stats = {"completed_winners": 0, "dpo_pairs": 0, "skipped_easy_or_zero": 0, "started_at": time.time()}
+    stats = {
+        "completed_winners": n_sft_existing,
+        "dpo_pairs": n_dpo_existing,
+        "skipped_easy_or_zero": n_skip_existing,
+        "started_at": prev_started,
+    }
     active_lanes: dict[str, dict[str, Any]] = {}
     io_lock = asyncio.Lock()
 
     async def flush_status_locked() -> None:
         doc = {
             "updated_at": time.strftime("%H:%M:%S"),
+            "updated_epoch": time.time(),
+            "started_at": stats["started_at"],
             "policy": "adapter-candidate-5 (T=2, omega=0.0, effort=75)",
             "slots_per_ring": slots_per_ring,
             "total_slot_budget": slots_per_ring * len(pool.ports),
@@ -2125,11 +2174,17 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
 
                 passes.sort(key=lambda x: (x["completion_tokens"], x.get("tool_errors", 0), x.get("turns", 1)))
                 winner = passes[0]
-                all_ptoks = [x["completion_tokens"] for x in passes]
+                all_ptoks = sorted(int(x["completion_tokens"]) for x in passes)
                 med_tok = float(statistics.median(all_ptoks))
+                iqr_tok = (
+                    int(all_ptoks[int(0.75 * (len(all_ptoks) - 1))]) - int(all_ptoks[int(0.25 * (len(all_ptoks) - 1))])
+                    if len(all_ptoks) >= 4
+                    else max(0, all_ptoks[-1] - all_ptoks[0])
+                )
+                rec_id = tid if tid.startswith("ac5_") else f"ac5_{bucket}_{tid}"
 
                 sft_rec: dict[str, Any] = {
-                    "id": f"ac5_{bucket}_{tid}",
+                    "id": rec_id,
                     "task_id": tid,
                     "bucket": bucket,
                     "source": f"ac5_t2_{bucket}",
@@ -2145,16 +2200,24 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                         "total_rollouts": tries,
                         "median_pass_tokens": round(med_tok, 1),
                         "max_pass_tokens": max(all_ptoks),
+                        "iqr_pass_tokens": iqr_tok,
+                        "valid_toks": all_ptoks,
                         "compression_vs_median": round(winner["completion_tokens"] / max(1.0, med_tok), 3),
+                        "temp": 0.65 if bucket == "b2" else 0.72,
+                        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     },
                 }
                 if bucket == "b2":
                     sft_rec["tools"] = OPENAI_TOOLS
                     sft_rec["turns"] = winner["turns"]
 
-                # --- Bank Prompt-Matched <think>-Masked DPO Pair ---
+                # --- Bank Prompt-Matched <think>-Masked DPO Pair (clean-stop negatives ONLY) ---
                 w_tok = winner["completion_tokens"]
-                bloated_fails = [x for x in fails if x["completion_tokens"] >= int(1.20 * w_tok)]
+                bloated_fails = [
+                    x for x in fails
+                    if x["completion_tokens"] >= int(1.20 * w_tok)
+                    and not str(x.get("reason", "")).startswith(("finish_reason_", "max_turns"))
+                ]
                 bloated_passes = [x for x in passes if x["completion_tokens"] >= int(1.75 * w_tok)]
                 dpo_rec = None
                 if bucket == "b2":
