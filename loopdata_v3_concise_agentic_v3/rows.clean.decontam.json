@@ -1,0 +1,36 @@
+{
+ "rows": "../dsv41-loop-train/loopdata_v3_concise_agentic_v3/rows.clean.jsonl",
+ "rows_sha256": "21335bc4d7e2a4ef39897c61edafaff1fae6d54888161536b8a3475617ac0e5e",
+ "source_rows": "../dsv41-loop-train/loopdata_v3_concise_agentic_v3/rows.jsonl",
+ "source_rows_sha256": "21335bc4d7e2a4ef39897c61edafaff1fae6d54888161536b8a3475617ac0e5e",
+ "n_in": 788,
+ "n_kept": 788,
+ "n_dropped": 0,
+ "threshold": 0.2,
+ "ngram": 13,
+ "bench": {
+  "agentic19": {
+   "n": 19,
+   "ids_sha256": "8713f1a0703dc3855988d88164296e916fdad4339337dec6ef39d559ed2a3537"
+  },
+  "dsh_hermes_eval16": {
+   "n": 16,
+   "ids_sha256": "3a4dac56179a39aab166d0f7930440bafe7cef87db3e21e09f33b2386879a6a9"
+  },
+  "humaneval": {
+   "n": 164,
+   "ids_sha256": "77da7ef3747c414099876a7a633bba803d6349f5387bfdfedc8f42a6ffc2e6c3"
+  },
+  "livecodebench": {
+   "n": 1055,
+   "ids_sha256": "0dbf7b95eca5e412b338b2a7eb891e626e8aebaad2d5f76129a712235f257dd0"
+  },
+  "mbpp": {
+   "n": 378,
+   "ids_sha256": "95e6c77cfd1638c5ef7b8edf3a852bcc3d2c541445a5c047c2bc2bfd8f39dbb1"
+  }
+ },
+ "bench_repos": [],
+ "dropped": [],
+ "pass": true
+}

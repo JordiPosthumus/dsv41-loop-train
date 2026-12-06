@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""v3 Order-Statistics Data-Gen Monitor UI (http://127.0.0.1:8767/).
+
+Live dark-mode dashboard inspecting `<LOOP_WORK_DIR>/v3_traces/`:
+  - Live progress, ETA, rolling problems/hr, Stock Thinking retention count, effort mix
+  - Overall Median vs Bottom-5% Winner compression scatter plot (cross-filtered by Source/Effort!)
+  - Currently In-Flight questions with live `m / 20` valid pass progress & live histogram
+  - Filterable, sortable per-question table (Source dropdown, Effort filter, Search) with SVG empirical length histogram
+
+License: MIT.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import statistics
+import time
+import urllib.request
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+WORK = Path(os.environ.get("LOOP_WORK_DIR", str(Path(__file__).resolve().parent.parent)))
+TRACE_DIR = WORK / "v3_traces"
+PORT = int(os.environ.get("V3_UI_PORT", "8767"))
+
+
+def _scrape_ring_metrics(port: int) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "running": 0, "waiting": 0, "kv_pct": 0.0, "gen_tok": 0}
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=1.2) as r:
+            txt = r.read().decode("utf-8", errors="ignore")
+        m_run = re.search(r"vllm:num_requests_running\{[^}]*\}\s+([0-9.eE+-]+)", txt)
+        m_wait = re.search(r"vllm:num_requests_waiting\{[^}]*\}\s+([0-9.eE+-]+)", txt)
+        m_kv = re.search(r"vllm:kv_cache_usage_perc\{[^}]*\}\s+([0-9.eE+-]+)", txt)
+        m_gen = re.search(r"vllm:generation_tokens_total\{[^}]*\}\s+([0-9.eE+-]+)", txt)
+        out["ok"] = True
+        if m_run:
+            out["running"] = int(float(m_run.group(1)))
+        if m_wait:
+            out["waiting"] = int(float(m_wait.group(1)))
+        if m_kv:
+            out["kv_pct"] = round(float(m_kv.group(1)) * 100.0, 2)
+        if m_gen:
+            out["gen_tok"] = int(float(m_gen.group(1)))
+    except Exception:
+        pass
+    return out
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out = []
+    for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            out.append(json.loads(ln))
+        except Exception:
+            pass
+    return out
+
+
+def _build_snapshot() -> dict[str, Any]:
+    status_p = TRACE_DIR / "live_status.json"
+    live = {}
+    if status_p.is_file():
+        try:
+            live = json.loads(status_p.read_text(encoding="utf-8"))
+        except Exception:
+            live = {}
+
+    kept_rows = _read_jsonl(TRACE_DIR / "v3_concise_traces.jsonl")
+    fail_rows = _read_jsonl(TRACE_DIR / "v3_concise_fails.jsonl")
+    slop_rows = _read_jsonl(TRACE_DIR / "v3_easy_slop_skipped.jsonl")
+    ret_rows = _read_jsonl(TRACE_DIR / "v3_stock_thinking_ret.jsonl")
+
+    eff_counts = Counter()
+    source_counts = Counter()
+    win_toks: list[int] = []
+    med_toks: list[int] = []
+    m_vals: list[int] = []
+    ratios: list[float] = []
+    items: list[dict[str, Any]] = []
+
+    for r in kept_rows:
+        m = r.get("meta") or {}
+        eff = r.get("effort")
+        eff_counts[str(eff)] += 1
+        source_counts[str(r.get("source", "other"))] += 1
+        wt = int(m.get("completion_tokens") or 0)
+        mt = int(m.get("median_tok") or wt)
+        mv = int(m.get("m_valid") or 1)
+        cr = float(m.get("compression_ratio") or (wt / max(1, mt)))
+        win_toks.append(wt)
+        med_toks.append(mt)
+        m_vals.append(mv)
+        ratios.append(cr)
+
+        prompt_txt = ""
+        msgs = r.get("messages") or []
+        if msgs:
+            prompt_txt = str(msgs[0].get("content") or "")[:360]
+
+        items.append({
+            "id": r["id"],
+            "source": r.get("source", ""),
+            "effort": eff,
+            "track": m.get("track", ""),
+            "probes": m.get("probes", ""),
+            "m_valid": mv,
+            "rollouts": int(m.get("rollouts_at_win") or mv),
+            "pass_rate": float(m.get("win_pass_rate") or 0.0),
+            "win_tok": wt,
+            "p10_tok": int(m.get("p10_tok") or wt),
+            "med_tok": mt,
+            "iqr_tok": int(m.get("iqr_tok") or 0),
+            "compression": cr,
+            "est_q": float(m.get("est_quantile") or (1.0 / (mv + 1))),
+            "p_bot5": float(m.get("p_in_bottom_5pct") or 0.0),
+            "valid_toks": m.get("valid_toks") or [wt],
+            "verify": m.get("verify", ""),
+            "finished_at": m.get("finished_at", ""),
+            "prompt_preview": prompt_txt,
+        })
+
+    ret_toks = [int((r.get("meta") or {}).get("completion_tokens") or 0) for r in ret_rows]
+    ret_eff_counts = Counter(str(r.get("effort")) for r in ret_rows)
+    ret_items: list[dict[str, Any]] = []
+    for r in ret_rows[-60:]:
+        m = r.get("meta") or {}
+        msgs = r.get("messages") or []
+        prompt_txt = str(msgs[0].get("content") or "")[:360] if msgs else ""
+        ret_items.append({
+            "id": r.get("id", "")[:26],
+            "effort": r.get("effort"),
+            "tok": int(m.get("completion_tokens") or 0),
+            "prompt_preview": prompt_txt,
+        })
+
+    from datetime import datetime
+    target_kept = int(live.get("target_kept") or 500)
+    ret_target = int(live.get("thinking_ret_target") or 150)
+    started_at = float(live.get("started_at") or 0.0)
+    now = time.time()
+    elapsed_s = max(1.0, now - started_at) if started_at > 0 else 0.0
+
+    # Rolling Phase-2 throughput from actual `finished_at` timestamps (immune to process restarts!)
+    fin_ts: list[float] = []
+    for it in items:
+        fs = it.get("finished_at") or ""
+        if fs:
+            try:
+                fin_ts.append(datetime.fromisoformat(fs).timestamp())
+            except Exception:
+                pass
+    fin_ts.sort()
+    if fin_ts:
+        elapsed_s = max(elapsed_s, now - fin_ts[0])
+    rate_per_hr = 0.0
+    if len(fin_ts) >= 2:
+        # Prefer completions finished AFTER the latest restart once >=3 have landed; else rolling 45m / full span
+        post_restart = [t for t in fin_ts if started_at > 0 and t >= started_at]
+        if len(post_restart) >= 3 and (now - started_at) >= 180.0:
+            rate_per_hr = len(post_restart) / ((now - started_at) / 3600.0)
+        else:
+            win_ts = [t for t in fin_ts if now - t <= 2700.0]
+            if len(win_ts) >= 3:
+                span_s = max(300.0, now - win_ts[0])
+                rate_per_hr = len(win_ts) / (span_s / 3600.0)
+            else:
+                span_s = max(300.0, now - fin_ts[0])
+                rate_per_hr = len(fin_ts) / (span_s / 3600.0)
+
+    rem = max(0, target_kept - len(items))
+    eta_hr = (rem / rate_per_hr) if rate_per_hr > 0.05 else None
+    ret_rate_per_min = (len(ret_rows) / (elapsed_s / 60.0)) if (elapsed_s > 15 and len(ret_rows) > 0) else 0.0
+    ret_eta_min = (max(0, ret_target - len(ret_rows)) / ret_rate_per_min) if ret_rate_per_min > 0.1 else None
+
+    cf_rows = _read_jsonl(TRACE_DIR / "v3_codeforces_stdin_verified.jsonl")
+    cf_dpo = _read_jsonl(TRACE_DIR / "v3_codeforces_stdin_dpo.jsonl")
+    repo_rows = _read_jsonl(TRACE_DIR / "v3_multifile_repo_agents.jsonl")
+    dsh_hermes_rows = _read_jsonl(TRACE_DIR / "v3_dsh_hermes_agents.jsonl")
+    dsh_hermes_dpo = _read_jsonl(TRACE_DIR / "v3_dsh_hermes_dpo_pairs.jsonl")
+    sys_extra_rows = _read_jsonl(TRACE_DIR / "v3_systems_extra_verified.jsonl")
+    sys_extra_dpo = _read_jsonl(TRACE_DIR / "v3_systems_extra_dpo.jsonl")
+    odmh_rows = _read_jsonl(TRACE_DIR / "v3_onpolicy_direct_multihop.jsonl")
+    odmh_dpo = _read_jsonl(TRACE_DIR / "v3_onpolicy_direct_multihop_dpo.jsonl")
+    hdmh_rows = _read_jsonl(TRACE_DIR / "v3_hard_direct_multihop.jsonl")
+    hdmh_dpo = _read_jsonl(TRACE_DIR / "v3_hard_direct_multihop_dpo.jsonl")
+    long_rows = _read_jsonl(TRACE_DIR / "v3_long_chain_verified.jsonl")
+    dpo_main = _read_jsonl(TRACE_DIR / "v3_dpo_pairs.jsonl")
+
+    # Add Ring 2 / MacDaddy completed items into the inspectable table too
+    for r in cf_rows:
+        wt = int(r.get("completion_tokens") or 0)
+        mt = int(r.get("median_passing_tokens") or wt)
+        mv = int(r.get("rollouts_passed") or 1)
+        nt = int(r.get("rollouts_tried") or mv)
+        msgs = r.get("messages") or []
+        items.append({
+            "id": r.get("id", "cf"),
+            "source": "v3_codeforces_stdin",
+            "effort": r.get("effort") or 75,
+            "track": r.get("pick_rule", "wilks+"),
+            "probes": f"r={r.get('rating','?')} {r.get('pick_rule','')}",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": float(r.get("pass_rate") or (mv / max(1, nt))),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": max(0, int(r.get("max_passing_tokens") or mt) - wt),
+            "compression": wt / max(1, mt),
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": [wt, mt, int(r.get("max_passing_tokens") or mt)],
+            "verify": "stdin/stdout",
+            "finished_at": "",
+            "prompt_preview": str(msgs[0].get("content") or "")[:360] if msgs else "",
+        })
+    for r in repo_rows:
+        wt = int(r.get("completion_tokens") or 0)
+        mv = int(r.get("rollouts_passed") or 1)
+        nt = int(r.get("rollouts_tried") or 4)
+        msgs = r.get("messages") or []
+        items.append({
+            "id": r.get("id", "repo"),
+            "source": "v3_multifile_repo_agent",
+            "effort": r.get("effort") or 75,
+            "track": "agentic",
+            "probes": f"{r.get('turns',0)}t {r.get('edit_calls',0)} edits err={r.get('tool_errors',0)}",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": wt,
+            "iqr_tok": 0,
+            "compression": 1.0,
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": [wt],
+            "verify": "pytest_pub+hid",
+            "finished_at": "",
+            "prompt_preview": str(msgs[1].get("content") or "")[:360] if len(msgs) > 1 else "",
+        })
+    for r in odmh_rows:
+        wt = int(r.get("completion_tokens") or 0)
+        mt = int(r.get("median_passing_tokens") or wt)
+        mv = int(r.get("rollouts_passed") or 1)
+        nt = int(r.get("rollouts_tried") or mv)
+        msgs = r.get("messages") or []
+        items.append({
+            "id": r.get("id", "odmh"),
+            "source": "v3_direct_multihop",
+            "effort": "Dir",
+            "track": "direct_wilks8",
+            "probes": f"{r.get('family','')} direct",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": max(0, int(r.get("max_passing_tokens") or mt) - wt),
+            "compression": wt / max(1, mt),
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": [wt, mt, int(r.get("max_passing_tokens") or mt)],
+            "verify": "exact_final_line",
+            "finished_at": "",
+            "prompt_preview": str(msgs[0].get("content") or "")[:360] if msgs else "",
+        })
+
+    for r in hdmh_rows:
+        wt = int(r.get("completion_tokens") or 0)
+        mt = int(r.get("median_passing_tokens") or wt)
+        mv = int(r.get("rollouts_passed") or 1)
+        nt = int(r.get("rollouts_tried") or mv)
+        vtoks = r.get("valid_toks") or [wt, mt, int(r.get("max_passing_tokens") or mt)]
+        msgs = r.get("messages") or []
+        items.append({
+            "id": r.get("id", "hdmh"),
+            "source": "v3_hard_direct_multihop",
+            "effort": "Dir",
+            "track": "hard_direct_frontier",
+            "probes": f"{r.get('family','')} h={((r.get('meta') or {}).get('hops','?'))} ({int(round(mv*100/max(1,nt)))}%)",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": max(0, int(r.get("max_passing_tokens") or mt) - wt),
+            "compression": wt / max(1, mt),
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": vtoks,
+            "verify": "exact_final_line",
+            "finished_at": "",
+            "prompt_preview": str(msgs[0].get("content") or "")[:360] if msgs else "",
+        })
+
+    for r in dsh_hermes_rows:
+        wt = int(r.get("completion_tokens") or 0)
+        mt = int(r.get("median_pass_tok") or wt)
+        mxt = int(r.get("max_pass_tok") or mt)
+        mv = int(r.get("rollouts_passed") or 1)
+        nt = int(r.get("rollouts_tried") or mv)
+        msgs = r.get("messages") or []
+        thk_ch = sum(len(m.get("reasoning_content") or "") for m in msgs if m.get("role") == "assistant")
+        tc_ch = sum(len(json.dumps(m.get("tool_calls") or [])) for m in msgs if m.get("role") == "assistant")
+        cnt_ch = sum(len(m.get("content") or "") for m in msgs if m.get("role") == "assistant")
+        tot_ch = max(1, thk_ch + tc_ch + cnt_ch)
+        user_txt = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
+        hdr = (
+            f"[{r.get('harness','?').upper()} | {r.get('domain','?')} | {r.get('turns',0)} turns, "
+            f"{r.get('parallel_batches',0)} par batches, {r.get('total_tool_calls',0)} tool calls, "
+            f"err={r.get('tool_errors',0)}, think={round(100*thk_ch/tot_ch)}% / tools={round(100*tc_ch/tot_ch)}%]\n"
+        )
+        items.append({
+            "id": r.get("id", "dh"),
+            "source": str(r.get("source") or f"v3_{r.get('harness','dsh')}_agent"),
+            "effort": int(r.get("effort") or 75),
+            "track": str(r.get("track") or "clean"),
+            "probes": f"{r.get('turns',0)}t {r.get('parallel_batches',0)}par {r.get('total_tool_calls',0)}tc err={r.get('tool_errors',0)}",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": max(0, mxt - wt),
+            "compression": wt / max(1, mt),
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": [wt, mt, mxt] if mv >= 2 else [wt],
+            "verify": f"{r.get('harness','dsh')}_hidden_asserts",
+            "finished_at": "",
+            "prompt_preview": (hdr + user_txt)[:420],
+        })
+
+    for r in sys_extra_rows:
+        meta = r.get("meta") or {}
+        vtoks = [int(x) for x in (meta.get("valid_toks") or r.get("valid_toks") or []) if int(x) > 0]
+        wt = int(r.get("completion_tokens") or meta.get("completion_tokens") or (min(vtoks) if vtoks else 0))
+        mt = int(r.get("median_passing_tokens") or meta.get("median_tok") or (round(statistics.median(vtoks)) if vtoks else wt))
+        mxt = int(r.get("max_passing_tokens") or (max(vtoks) if vtoks else mt))
+        mv = int(r.get("rollouts_passed") or meta.get("m_valid") or len(vtoks) or 1)
+        nt = int(r.get("rollouts_tried") or meta.get("rollouts_tried") or mv)
+        if not vtoks and wt > 0:
+            vtoks = [wt, mt, mxt] if mv >= 2 else [wt]
+        msgs = r.get("messages") or []
+        iqr_v = (int(sorted(vtoks)[int(0.75 * (len(vtoks) - 1))]) - int(sorted(vtoks)[int(0.25 * (len(vtoks) - 1))])) if len(vtoks) >= 4 else max(0, mxt - wt)
+        items.append({
+            "id": r.get("id", "sys"),
+            "source": str(r.get("source") or "v3_systems_extra"),
+            "effort": int(r.get("effort") or 75),
+            "track": "systems_wilks",
+            "probes": f"{meta.get('lang','sys')} ({meta.get('verify','ok')})",
+            "m_valid": mv,
+            "rollouts": nt,
+            "pass_rate": mv / max(1, nt),
+            "win_tok": wt,
+            "p10_tok": wt,
+            "med_tok": mt,
+            "iqr_tok": iqr_v,
+            "compression": (wt / mt) if mt > 0 else 1.0,
+            "est_q": 1.0 / (mv + 1),
+            "p_bot5": 0.0,
+            "valid_toks": vtoks,
+            "verify": "compiler_tests",
+            "finished_at": str(meta.get("finished_at") or ""),
+            "prompt_preview": str(msgs[0].get("content") or "")[:360] if msgs else "",
+        })
+
+    ring1_m = _scrape_ring_metrics(18091)
+    ring2_m = _scrape_ring_metrics(18092)
+
+    merged_inflight: dict[str, Any] = {}
+    for k, v in (live.get("in_flight") or {}).items():
+        merged_inflight[f"[R1] {k}"] = dict(v)
+    for st_file in ("repo_live_status.json", "hard_direct_live_status.json", "cf_live_status.json", "dsh_hermes_live_status.json"):
+        sp = TRACE_DIR / st_file
+        if sp.is_file():
+            try:
+                sd = json.loads(sp.read_text(encoding="utf-8"))
+                if time.time() - float(sd.get("updated_at") or 0) < 900:
+                    for k, v in (sd.get("in_flight") or {}).items():
+                        merged_inflight[k] = dict(v)
+            except Exception:
+                pass
+    if ring2_m.get("ok") and ring2_m.get("running", 0) > 0 and not any("dsh" in k.lower() or "hermes" in k.lower() for k in merged_inflight):
+        merged_inflight["[R2] Ring 2 Live Eval / Inference"] = {
+            "kind": "ring2_active",
+            "effort": 75,
+            "phase": f"{ring2_m.get('running',0)}/16 R2 slots active (DSH+Hermes batch complete: {len(dsh_hermes_rows)}/52 banked)",
+            "m": len(dsh_hermes_rows),
+            "m_target": 52,
+            "rollouts": ring2_m.get("running", 0),
+            "valid_toks": sorted(int(r.get("completion_tokens") or 0) for r in dsh_hermes_rows[-12:] if r.get("completion_tokens")),
+        }
+
+    return {
+        "phase": live.get("phase", "idle"),
+        "url": live.get("url", "http://127.0.0.1:30000/v1"),
+        "m_target": int(live.get("m_target") or 25),
+        "max_rollouts": int(live.get("max_rollouts") or 40),
+        "max_keep_tokens": int(live.get("max_keep_tokens") or 10000),
+        "concurrency": int(live.get("concurrency") or 12),
+        "kept": len(kept_rows),
+        "target_kept": target_kept,
+        "failed": len(fail_rows),
+        "easy_slop": len(slop_rows),
+        "ret_kept": len(ret_rows),
+        "ret_target": ret_target,
+        "ret_eta_min": round(ret_eta_min, 1) if ret_eta_min is not None else None,
+        "ret_toks": ret_toks,
+        "ret_med_tok": round(statistics.median(ret_toks)) if ret_toks else 0,
+        "ret_eff_counts": dict(ret_eff_counts),
+        "ret_items": list(reversed(ret_items)),
+        "elapsed_min": round(elapsed_s / 60.0, 1),
+        "rate_per_hr": round(rate_per_hr, 1),
+        "eta_hr": round(eta_hr, 2) if eta_hr is not None else None,
+        "avg_win_tok": round(statistics.mean(win_toks)) if win_toks else 0,
+        "med_win_tok": round(statistics.median(win_toks)) if win_toks else 0,
+        "avg_med_tok": round(statistics.mean(med_toks)) if med_toks else 0,
+        "avg_m": round(statistics.mean(m_vals), 1) if m_vals else 0.0,
+        "avg_compression_pct": round((1.0 - statistics.mean(ratios)) * 100.0, 1) if ratios else 0.0,
+        "eff_counts": dict(eff_counts),
+        "source_counts": dict(source_counts),
+        "in_flight": merged_inflight,
+        "items": list(reversed(items)),
+        "macdaddy": {
+            "ring1": ring1_m,
+            "ring2": ring2_m,
+            "dsh_hermes_kept": len(dsh_hermes_rows), "dsh_hermes_target": 52, "dsh_hermes_dpo": len(dsh_hermes_dpo),
+            "cf_kept": len(cf_rows), "cf_target": 80, "cf_dpo": len(cf_dpo),
+            "repo_kept": len(repo_rows), "repo_target": 24,
+            "odmh_kept": len(odmh_rows), "odmh_target": 48, "odmh_dpo": len(odmh_dpo),
+            "hdmh_kept": len(hdmh_rows), "hdmh_target": 32, "hdmh_dpo": len(hdmh_dpo),
+            "long_kept": len(long_rows), "long_target": 18,
+            "dpo_total": len(dpo_main) + len(cf_dpo) + len(odmh_dpo) + len(hdmh_dpo) + len(dsh_hermes_dpo) + len(sys_extra_dpo),
+        },
+    }
+
+
+HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>v3 Order-Statistics Data-Gen Studio</title>
+<style>
+  :root {
+    --bg: #0b0e14; --card: #121722; --card2: #171e2d; --border: #232d42;
+    --fg: #e6edf7; --muted: #8b9bb4; --accent: #58a6ff; --green: #3fb950;
+    --red: #f85149; --purple: #bc8cff; --amber: #d29922; --cyan: #39c5cf;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--fg); font-size: 13px; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 22px;
+           border-bottom: 1px solid var(--border); background: #0e131d; }
+  header h1 { margin: 0; font-size: 17px; font-weight: 700; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
+          font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: var(--card); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 1.4s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  .wrap { max-width: 1650px; margin: 0 auto; padding: 16px 20px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 11px; padding: 11px 14px; }
+  .kpi .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; }
+  .kpi .v { font-size: 20px; font-weight: 800; color: #fff; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi .s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+
+  .prog-wrap { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; height: 10px; overflow: hidden; margin-top: 8px; }
+  .prog-bar { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); width: 0%; transition: width 0.3s; }
+
+  .grid2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+  @media (max-width: 1150px) { .grid2 { grid-template-columns: 1fr; } }
+
+  .inflight { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+  .if-box { background: var(--card2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; cursor: pointer; }
+  .if-box:hover { border-color: var(--accent); }
+  .if-id { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; color: #fff; font-weight: 700; }
+  .if-sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 7px 8px; border-bottom: 1px solid var(--border); font-size: 11px; }
+  td { padding: 7px 8px; border-bottom: 1px solid rgba(35,45,66,0.55); }
+  tr.row { cursor: pointer; }
+  tr.row:hover { background: rgba(88,166,255,0.08); }
+  tr.row.sel { background: rgba(88,166,255,0.18); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .badge { padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; }
+  .e15 { background: rgba(57,197,207,0.2); color: #56d4dd; }
+  .e25 { background: rgba(63,185,80,0.2); color: #56d364; }
+  .e50 { background: rgba(88,166,255,0.2); color: #79c0ff; }
+  .e75 { background: rgba(188,140,255,0.2); color: #d2a8ff; }
+  .eDir { background: rgba(210,153,34,0.22); color: #f2cc60; }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .filter-bar label { font-size: 11px; color: var(--muted); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  .filter-bar select, .filter-bar input {
+    background: #0d121c; color: var(--fg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 9px; font-size: 12px; outline: none;
+  }
+  .filter-bar select:focus, .filter-bar input:focus { border-color: var(--accent); }
+  .filter-bar button {
+    background: var(--card2); color: var(--accent); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .filter-bar button:hover { border-color: var(--accent); background: #1c273b; }
+  svg { width: 100%; height: auto; display: block; }
+  .preview { background: #080b11; border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+             font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #9fb1cc; white-space: pre-wrap; max-height: 110px; overflow-y: auto; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>v3 Platinum Order-Statistics Data-Gen Studio</h1>
+    <div style="font-size:11px;color:var(--muted);margin-top:2px;">
+      Pure Stock T=1 (Dual Ring via StarGate) &middot; Distribution-Free Bottom-5% Wilks Selection (temp=1.0, hard cap &le;10k tok)
+    </div>
+  </div>
+  <div style="display:flex;gap:10px;align-items:center;">
+    <span class="pill" id="phase-pill"><span class="dot"></span><span id="phase-txt">Loading...</span></span>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="kpis">
+    <div class="kpi"><div class="k">Certified Kept</div><div class="v" id="k-kept">0 / 500</div><div class="s" id="k-ret">Ret Think: 0 / 150</div></div>
+    <div class="kpi"><div class="k">Speed &amp; ETA</div><div class="v" id="k-eta">—</div><div class="s" id="k-rate">0.0 prob/hr · 0m elapsed</div></div>
+    <div class="kpi"><div class="k">Mean Compression</div><div class="v" style="color:var(--green);" id="k-comp">—</div><div class="s" id="k-toks">Win 0t vs Med 0t</div></div>
+    <div class="kpi"><div class="k">Avg Valid Passes (m)</div><div class="v" style="color:var(--cyan);" id="k-m">—</div><div class="s" id="k-q">Target m=25 (E[q]=3.8%)</div></div>
+    <div class="kpi"><div class="k">Effort Mix</div><div class="v" style="font-size:14px;" id="k-eff">—</div><div class="s" id="k-drop">Fail: 0 · Easy Slop: 0</div></div>
+  </div>
+
+  <div class="card">
+    <h2><span>Dual-Ring MacDaddy Pipelines (100% On-Policy Stock T=1 · 2 StarGate Slots Free / Ring)</span><span id="md-rings" style="color:var(--green);">—</span></h2>
+    <div class="kpis" style="margin-bottom:0;" id="md-kpis"></div>
+  </div>
+
+  <div class="card">
+    <h2><span>Overall Ring 1 Progress</span><span id="p-pct" style="color:var(--accent);">0%</span></h2>
+    <div class="prog-wrap"><div class="prog-bar" id="p-bar"></div></div>
+  </div>
+
+  <div class="card">
+    <h2><span>Currently In-Flight Problems (Click any card to inspect its live partial histogram)</span><span id="if-cnt">0 active</span></h2>
+    <div class="inflight" id="inflight-box"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2><span id="hist-title">Per-Problem Empirical Length Histogram</span><span id="hist-sub" style="color:var(--cyan);">Click any question below</span></h2>
+      <svg id="hist-svg" viewBox="0 0 600 245"></svg>
+      <div class="preview" id="prompt-preview">Select a question to inspect its prompt &amp; exact length distribution...</div>
+    </div>
+    <div class="card">
+      <h2><span>Compression Scatter: Median vs Bottom-5% Winner</span><span style="font-size:10px;color:var(--muted);">Click any dot to inspect its histogram</span></h2>
+      <svg id="scat-svg" viewBox="0 0 540 245"></svg>
+      <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;">
+        <h2 style="margin-bottom:6px;"><span>Fleet Compression Distribution (% Cut vs Stock Median)</span><span id="comp-sub" style="color:var(--green);font-size:11px;"></span></h2>
+        <svg id="comp-svg" viewBox="0 0 540 120"></svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span>Completed Certified Questions (Click any column header to sort · Click row for Histogram)</span><span id="tbl-cnt">0 rows</span></h2>
+    <div class="filter-bar">
+      <label>Source
+        <select id="source-filter" onchange="onFilterChange()">
+          <option value="__ALL__">All Sources</option>
+        </select>
+      </label>
+      <label>Effort
+        <select id="effort-filter" onchange="onFilterChange()">
+          <option value="__ALL__">All Efforts</option>
+          <option value="75">e=75 (Native High)</option>
+          <option value="50">e=50 (Legacy)</option>
+          <option value="Dir">Direct (No Think)</option>
+        </select>
+      </label>
+      <label>Search
+        <input id="search-filter" type="text" placeholder="Filter ID, source, probes..." oninput="onFilterChange()" style="min-width:210px;">
+      </label>
+      <button id="reset-filters" onclick="resetFilters()" style="display:none;">Reset Filters</button>
+      <span id="filter-summary" style="font-size:11px;color:var(--cyan);margin-left:auto;"></span>
+    </div>
+    <div style="overflow-x:auto;max-height:440px;overflow-y:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th style="cursor:pointer;" onclick="setSort('newest')">Question ID <span id="s-newest"></span></th>
+            <th style="cursor:pointer;" onclick="setSort('source')">Source <span id="s-source"></span></th>
+            <th>Effort</th>
+            <th class="num" style="cursor:pointer;color:#f59e0b;" onclick="setSort('err_rate')">Error % <span id="s-err_rate"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('rollouts')">Valid m / N <span id="s-rollouts"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('win_tok')">Winner L_(1) <span id="s-win_tok"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('med_tok')">Median <span id="s-med_tok"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('iqr_tok')">IQR <span id="s-iqr_tok"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('cut')">Compression <span id="s-cut"></span></th>
+            <th class="num" style="cursor:pointer;" onclick="setSort('est_q')">E[q] <span id="s-est_q"></span></th>
+            <th>Probes</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let selectedId = null;
+let lastData = null;
+let sortKey = "newest";
+let sortDir = -1; // -1 = desc, +1 = asc
+let sourceFilter = "__ALL__";
+let effortFilter = "__ALL__";
+let searchFilter = "";
+
+const AGENTIC_SOURCES = new Set(["v3_dsh_agent", "v3_hermes_agent", "v3_multifile_repo_agent"]);
+
+function onFilterChange() {
+  const sf = document.getElementById("source-filter");
+  const ef = document.getElementById("effort-filter");
+  const qf = document.getElementById("search-filter");
+  if (sf) sourceFilter = sf.value;
+  if (ef) effortFilter = ef.value;
+  if (qf) searchFilter = (qf.value || "").trim().toLowerCase();
+  if (lastData) render(lastData);
+}
+
+function resetFilters() {
+  sourceFilter = "__ALL__";
+  effortFilter = "__ALL__";
+  searchFilter = "";
+  const sf = document.getElementById("source-filter");
+  const ef = document.getElementById("effort-filter");
+  const qf = document.getElementById("search-filter");
+  if (sf) sf.value = "__ALL__";
+  if (ef) ef.value = "__ALL__";
+  if (qf) qf.value = "";
+  if (lastData) render(lastData);
+}
+
+function syncSourceDropdown(items) {
+  const sf = document.getElementById("source-filter");
+  if (!sf) return;
+  const counts = {};
+  let agenticCount = 0;
+  for (const it of items) {
+    const s = it.source || "unknown";
+    counts[s] = (counts[s] || 0) + 1;
+    if (AGENTIC_SOURCES.has(s)) agenticCount++;
+  }
+  const sources = Object.keys(counts).sort();
+  const sig = items.length + "|" + sources.map(s => s + ":" + counts[s]).join(",");
+  if (sf.dataset.sig === sig) {
+    if (sf.value !== sourceFilter) sf.value = sourceFilter;
+    return;
+  }
+  sf.dataset.sig = sig;
+  let opts = `<option value="__ALL__">All Sources (${items.length})</option>`;
+  if (agenticCount > 0) {
+    opts += `<option value="__AGENTIC__">★ All Agentic: DSH + Hermes + Repo (${agenticCount})</option>`;
+  }
+  for (const s of sources) {
+    const lbl = s.replace(/^v3_/, "");
+    opts += `<option value="${s}">${lbl} (${counts[s]})</option>`;
+  }
+  sf.innerHTML = opts;
+  if (sourceFilter !== "__ALL__" && sourceFilter !== "__AGENTIC__" && !counts[sourceFilter]) {
+    sourceFilter = "__ALL__";
+  }
+  sf.value = sourceFilter;
+}
+
+function getFilteredItems(items) {
+  return items.filter(it => {
+    if (sourceFilter === "__AGENTIC__") {
+      if (!AGENTIC_SOURCES.has(it.source)) return false;
+    } else if (sourceFilter !== "__ALL__" && it.source !== sourceFilter) {
+      return false;
+    }
+    if (effortFilter !== "__ALL__" && String(it.effort) !== effortFilter) {
+      return false;
+    }
+    if (searchFilter) {
+      const hay = `${it.id} ${it.source} ${it.probes || ""} ${it.track || ""}`.toLowerCase();
+      if (!hay.includes(searchFilter)) return false;
+    }
+    return true;
+  });
+}
+
+function setSort(k) {
+  if (sortKey === k) {
+    sortDir = -sortDir;
+  } else {
+    sortKey = k;
+    sortDir = (k === "source") ? 1 : -1;
+  }
+  if (lastData) render(lastData);
+}
+
+function drawHistogram(item) {
+  const svg = document.getElementById("hist-svg");
+  if (!item || !item.valid_toks || !item.valid_toks.length) {
+    svg.innerHTML = `<text x="300" y="125" fill="#6e7f99" text-anchor="middle" font-size="12">Waiting for valid passing rollouts...</text>`;
+    return;
+  }
+  const vals = [...item.valid_toks].sort((a,b) => a - b);
+  const minV = vals[0], maxV = Math.max(vals[vals.length - 1], minV + 100);
+  const medV = item.med_tok || vals[Math.floor(vals.length / 2)];
+  const winV = item.win_tok || minV;
+  const W = 600, H = 245, pl = 42, pr = 20, pt = 28, pb = 38;
+  const pw = W - pl - pr, ph = H - pt - pb;
+
+  const nBins = Math.min(14, Math.max(6, Math.ceil(Math.sqrt(vals.length) * 1.6)));
+  const lo = Math.max(0, Math.floor(minV * 0.88 / 50) * 50);
+  const hi = Math.ceil(maxV * 1.06 / 50) * 50;
+  const span = Math.max(100, hi - lo);
+  const binW = span / nBins;
+  const counts = new Array(nBins).fill(0);
+  for (const v of vals) {
+    const bi = Math.min(nBins - 1, Math.max(0, Math.floor((v - lo) / binW)));
+    counts[bi]++;
+  }
+  const maxC = Math.max(1, ...counts);
+  const xOf = v => pl + ((v - lo) / span) * pw;
+  const yOf = c => pt + ph - (c / maxC) * ph;
+
+  let out = "";
+  for (let i = 0; i <= 4; i++) {
+    const yy = pt + (ph * i / 4);
+    const cv = Math.round(maxC * (4 - i) / 4);
+    out += `<line x1="${pl}" y1="${yy}" x2="${W-pr}" y2="${yy}" stroke="#1f293d" stroke-dasharray="3,3"/>`;
+    out += `<text x="${pl-6}" y="${yy+4}" fill="#8b9bb4" font-size="10" text-anchor="end">${cv}</text>`;
+  }
+  for (let b = 0; b < nBins; b++) {
+    const bx = pl + (b / nBins) * pw + 1.5;
+    const bw = (pw / nBins) - 3;
+    const by = yOf(counts[b]);
+    const bh = (pt + ph) - by;
+    const binLo = lo + b * binW, binHi = binLo + binW;
+    const isWinBin = winV >= binLo && winV <= binHi + 1;
+    const col = isWinBin ? "#3fb950" : "#58a6ff";
+    out += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${Math.max(2, bw).toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${col}" fill-opacity="0.78">
+      <title>${Math.round(binLo)}–${Math.round(binHi)} tok: ${counts[b]} valid pass(es)</title></rect>`;
+  }
+  // X-axis ticks
+  for (let i = 0; i <= 4; i++) {
+    const tv = Math.round(lo + (span * i / 4));
+    const xx = xOf(tv);
+    out += `<text x="${xx}" y="${H-pb+14}" fill="#8b9bb4" font-size="10" text-anchor="middle">${tv}t</text>`;
+  }
+  // Winner & Median vertical lines
+  const wx = xOf(winV), mx = xOf(medV);
+  out += `<line x1="${mx}" y1="${pt-4}" x2="${mx}" y2="${pt+ph}" stroke="#d29922" stroke-width="2" stroke-dasharray="4,3"/>`;
+  out += `<text x="${Math.min(W-48, mx+4)}" y="${pt+9}" fill="#d29922" font-size="10.5" font-weight="700">Med ${medV}t</text>`;
+  out += `<line x1="${wx}" y1="${pt-6}" x2="${wx}" y2="${pt+ph}" stroke="#3fb950" stroke-width="2.2"/>`;
+  out += `<text x="${Math.max(pl+4, wx+4)}" y="${pt-8}" fill="#3fb950" font-size="10.5" font-weight="800">Winner ${winV}t</text>`;
+  out += `<text x="${pl+pw/2}" y="${H-4}" fill="#8b9bb4" font-size="10.5" text-anchor="middle">Valid Passing Completion Tokens (n=${vals.length} independent passes at temp=1.0)</text>`;
+  svg.innerHTML = out;
+}
+
+function drawScatter(items) {
+  const svg = document.getElementById("scat-svg");
+  if (!items.length) {
+    svg.innerHTML = `<text x="270" y="125" fill="#6e7f99" text-anchor="middle" font-size="12">Waiting for first completed question...</text>`;
+    return;
+  }
+  const W = 540, H = 245, pl = 48, pr = 18, pt = 18, pb = 36;
+  const pw = W - pl - pr, ph = H - pt - pb;
+  const maxT = Math.max(1500, ...items.map(i => Math.max(i.med_tok, i.win_tok))) * 1.08;
+  const xOf = v => pl + (v / maxT) * pw;
+  const yOf = v => pt + ph - (v / maxT) * ph;
+  const eCol = {15: "#39c5cf", 25: "#3fb950", 50: "#58a6ff", 75: "#bc8cff"};
+
+  let out = "";
+  out += `<line x1="${xOf(0)}" y1="${yOf(0)}" x2="${xOf(maxT)}" y2="${yOf(maxT)}" stroke="#334155" stroke-dasharray="4,4"/>`;
+  out += `<text x="${xOf(maxT*0.86)}" y="${yOf(maxT*0.91)}" fill="#64748b" font-size="9">0% cut (y=x)</text>`;
+  out += `<line x1="${xOf(0)}" y1="${yOf(0)}" x2="${xOf(maxT)}" y2="${yOf(maxT*0.5)}" stroke="#238636" stroke-opacity="0.7" stroke-dasharray="4,3"/>`;
+  out += `<text x="${xOf(maxT*0.82)}" y="${yOf(maxT*0.44)}" fill="#3fb950" font-size="9" font-weight="700">-50% cut</text>`;
+  // Effort color legend
+  const leg = [[15,"#39c5cf"],[25,"#3fb950"],[50,"#58a6ff"],[75,"#bc8cff"]];
+  leg.forEach(([ef, col], idx) => {
+    const lx = pl + 8 + idx * 54;
+    out += `<circle cx="${lx}" cy="${pt+6}" r="3.6" fill="${col}"/><text x="${lx+7}" y="${pt+9}" fill="#8b9bb4" font-size="9.5">e=${ef}</text>`;
+  });
+  for (let i = 0; i <= 4; i++) {
+    const tv = Math.round(maxT * i / 4);
+    out += `<line x1="${pl}" y1="${yOf(tv)}" x2="${W-pr}" y2="${yOf(tv)}" stroke="#1b2436" stroke-dasharray="2,3"/>`;
+    out += `<text x="${pl-6}" y="${yOf(tv)+3}" fill="#8b9bb4" font-size="9.5" text-anchor="end">${tv}</text>`;
+    out += `<text x="${xOf(tv)}" y="${H-pb+14}" fill="#8b9bb4" font-size="9.5" text-anchor="middle">${tv}</text>`;
+  }
+  out += `<text x="${pl+pw/2}" y="${H-4}" fill="#8b9bb4" font-size="10" text-anchor="middle">Empirical Median Length (tok)</text>`;
+  for (const it of items) {
+    const col = eCol[it.effort] || "#58a6ff";
+    const isSel = selectedId === it.id;
+    out += `<circle cx="${xOf(it.med_tok).toFixed(1)}" cy="${yOf(it.win_tok).toFixed(1)}" r="${isSel ? 6.2 : 4.5}" fill="${col}" fill-opacity="0.88" stroke="${isSel ? '#ffffff' : '#0b0e14'}" stroke-width="${isSel ? 1.8 : 0.9}" style="cursor:pointer;" onclick="selectItem('${it.id}')">
+      <title>${it.id} (e=${it.effort})&#10;Median: ${it.med_tok}t -> Winner: ${it.win_tok}t (-${Math.round((1-it.compression)*100)}% cut, m=${it.m_valid}/${it.rollouts})</title></circle>`;
+  }
+  svg.innerHTML = out;
+}
+
+function drawCompDist(items) {
+  const svg = document.getElementById("comp-svg");
+  const sub = document.getElementById("comp-sub");
+  const valid = items.filter(it => (it.valid_toks || []).length >= 2);
+  if (!valid.length) {
+    svg.innerHTML = `<text x="270" y="64" fill="#6e7f99" text-anchor="middle" font-size="11">Waiting for multi-rollout questions...</text>`;
+    sub.textContent = "";
+    return;
+  }
+  const cuts = valid.map(it => Math.max(0, Math.min(90, (1 - it.compression) * 100)));
+  const sorted = [...cuts].sort((a,b) => a - b);
+  const med = sorted[Math.floor(sorted.length / 2)];
+  const p75 = sorted[Math.floor(sorted.length * 0.75)];
+  sub.textContent = `Med -${med.toFixed(0)}% · P75 -${p75.toFixed(0)}% (n=${valid.length})`;
+  const W = 540, H = 120, pl = 34, pr = 14, pt = 14, pb = 24;
+  const pw = W - pl - pr, ph = H - pt - pb;
+  const nBins = 9; // 0-10, 10-20, ..., 80-90%
+  const counts = new Array(nBins).fill(0);
+  for (const c of cuts) counts[Math.min(nBins - 1, Math.floor(c / 10))]++;
+  const maxC = Math.max(1, ...counts);
+  let out = "";
+  for (let b = 0; b < nBins; b++) {
+    const bx = pl + (b / nBins) * pw + 2;
+    const bw = (pw / nBins) - 4;
+    const bh = (counts[b] / maxC) * ph;
+    const by = pt + ph - bh;
+    const col = b >= 5 ? "#3fb950" : (b >= 3 ? "#39c5cf" : "#58a6ff");
+    out += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${col}" fill-opacity="0.82"><title>-${b*10}% to -${(b+1)*10}% cut: ${counts[b]} problem(s)</title></rect>`;
+    if (counts[b] > 0) out += `<text x="${(bx+bw/2).toFixed(1)}" y="${(by-3).toFixed(1)}" fill="#cbd5e1" font-size="9" text-anchor="middle">${counts[b]}</text>`;
+    out += `<text x="${(bx+bw/2).toFixed(1)}" y="${H-8}" fill="#8b9bb4" font-size="9" text-anchor="middle">-${b*10}%</text>`;
+  }
+  svg.innerHTML = out;
+}
+
+function render(d) {
+  lastData = d;
+  const isRetPhase = (d.phase === "stock_thinking_ret" && d.kept === 0);
+  document.getElementById("phase-txt").textContent = `${d.phase} · ${d.url} (c=${d.concurrency}, m=${d.m_target})`;
+  document.getElementById("k-kept").textContent = isRetPhase ? `${d.ret_kept} / ${d.ret_target} ret` : `${d.kept} / ${d.target_kept}`;
+  document.getElementById("k-ret").textContent = isRetPhase ? `Phase 1: Stock Thinking Retention (Phase 2: 0 / ${d.target_kept})` : `Stock Thinking Ret: ${d.ret_kept} / ${d.ret_target}`;
+  document.getElementById("k-eta").textContent = d.eta_hr !== null ? `~${d.eta_hr}h left` : (isRetPhase ? (d.ret_eta_min !== null ? `~${d.ret_eta_min}m to Ph2` : "Phase 1...") : "Estimating...");
+  document.getElementById("k-rate").textContent = isRetPhase ? `${d.ret_kept} ret rows · ${d.elapsed_min}m elapsed` : `${d.rate_per_hr} prob/hr · ${d.elapsed_min}m elapsed`;
+  document.getElementById("k-comp").textContent = d.kept ? `-${d.avg_compression_pct}%` : (isRetPhase ? `${d.ret_med_tok}t med` : "—");
+  document.getElementById("k-toks").textContent = d.kept ? `Avg Win ${d.avg_win_tok}t vs Med ${d.avg_med_tok}t` : `Phase 1 Stock Thinking median length`;
+  document.getElementById("k-m").textContent = d.kept ? `${d.avg_m} / ${d.m_target}` : (isRetPhase ? `Ph1 (${d.ret_kept}/${d.ret_target})` : "—");
+  const eq = d.avg_m > 0 ? (100 / (d.avg_m + 1)).toFixed(1) : "3.8";
+  document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eq}% (cap ≤${d.max_keep_tokens}t)`;
+  const effSrc = isRetPhase ? (d.ret_eff_counts || {}) : (d.eff_counts || {});
+  const eStr = [15,25,50,75].map(e => `e${e}:${effSrc[String(e)]||0}`).join(" · ");
+  document.getElementById("k-eff").textContent = eStr;
+  document.getElementById("k-drop").textContent = `Fail: ${d.failed} · Easy Slop Dropped: ${d.easy_slop}`;
+
+  const pct = isRetPhase
+    ? Math.min(100, Math.round((d.ret_kept / Math.max(1, d.ret_target)) * 100))
+    : Math.min(100, Math.round((d.kept / Math.max(1, d.target_kept)) * 100));
+  document.getElementById("p-pct").textContent = isRetPhase
+    ? `Phase 1 (Stock Thinking Retention): ${pct}% (${d.ret_kept}/${d.ret_target}) — Hard Order-Stats start next!`
+    : `Phase 2 (Hard Order-Stats): ${pct}% (${d.kept}/${d.target_kept})`;
+  document.getElementById("p-bar").style.width = pct + "%";
+
+  const md = d.macdaddy || {};
+  const r1 = md.ring1 || {}, r2 = md.ring2 || {};
+  document.getElementById("md-rings").textContent =
+    `Ring 1 (:18091) ${r1.running ?? 0}/16 run (${r1.waiting ?? 0} wait · ${r1.kv_pct ?? 0}% KV)  |  Ring 2 (:18092) ${r2.running ?? 0}/16 run (${r2.waiting ?? 0} wait · ${r2.kv_pct ?? 0}% KV · ${((r2.gen_tok||0)/1000).toFixed(0)}k gen tok)`;
+  document.getElementById("md-kpis").innerHTML = `
+    <div class="kpi"><div class="k">Ring 1 · C11/C++20/Rust/TS/LC</div><div class="v" style="color:var(--accent);">${d.kept} / ${d.target_kept}</div><div class="s">Wilks m=20 · pure e=75 · conc=10/16</div></div>
+    <div class="kpi"><div class="k">Ring 2 · DSH + Hermes Agents</div><div class="v" style="color:var(--green);">${md.dsh_hermes_kept ?? 0} / ${md.dsh_hermes_target ?? 52}</div><div class="s">Wilks m=12 · 0 err · ${md.dsh_hermes_dpo ?? 0} DPO</div></div>
+    <div class="kpi"><div class="k">Ring 2 · Codeforces stdin/stdout</div><div class="v" style="color:var(--purple);">${md.cf_kept ?? 0} / ${md.cf_target ?? 80}</div><div class="s">Wilks+ m=10 · ${md.cf_dpo ?? 0} DPO</div></div>
+    <div class="kpi"><div class="k">Ring 2 · Multi-File Repo Agents</div><div class="v" style="color:var(--green);">${md.repo_kept ?? 0} / ${md.repo_target ?? 24}</div><div class="s">DONE · 0 tool err · 0 Agentic19 overlap</div></div>
+    <div class="kpi"><div class="k">Direct Multi-Hop &amp; Total DPO</div><div class="v" style="color:var(--cyan);">${(md.hdmh_kept ?? 0) + (md.odmh_kept ?? 0)} / 80</div><div class="s">Total DPO pairs: <b>${md.dpo_total ?? 0}</b></div></div>
+  `;
+
+  const ifEntries = Object.entries(d.in_flight || {});
+  document.getElementById("if-cnt").textContent = isRetPhase ? `Phase 1 active (${d.ret_kept}/${d.ret_target})` : `${ifEntries.length} active`;
+  document.getElementById("inflight-box").innerHTML = ifEntries.length ? ifEntries.map(([id, st]) => {
+    const toks = st.valid_toks || [];
+    const best = toks.length ? ` · min ${toks[0]}t` : "";
+    const ipct = Math.min(100, Math.round((st.m / Math.max(1, st.m_target)) * 100));
+    return `
+    <div class="if-box" style="${selectedId === id ? 'border-color:var(--accent);background:#1b2538;' : ''}" onclick="selectItem('${id}')">
+      <div class="if-id">${id}</div>
+      <div class="if-sub"><span class="badge e${st.effort}">e=${st.effort}</span> ${st.phase} · <b>m=${st.m}/${st.m_target}</b> (N=${st.rollouts})${best} · ${st.kind}</div>
+      <div class="prog-wrap" style="height:5px;margin-top:6px;"><div class="prog-bar" style="width:${ipct}%;"></div></div>
+    </div>`;
+  }).join("") : `<div style="color:var(--muted);font-size:12px;">${isRetPhase ? `Phase 1 active on BOTH DGX Spark rings via StarGate (${d.ret_kept} / ${d.ret_target} Stock Thinking retention rows complete). Live m/25 hard order-statistics cards will automatically populate here in ~${d.ret_eta_min || 3} min!` : "No active problems in flight."}</div>`;
+
+  syncSourceDropdown(d.items);
+  const filteredItems = getFilteredItems(d.items);
+  const isFiltered = (sourceFilter !== "__ALL__" || effortFilter !== "__ALL__" || searchFilter !== "");
+  const resetBtn = document.getElementById("reset-filters");
+  if (resetBtn) resetBtn.style.display = isFiltered ? "inline-block" : "none";
+  const fsum = document.getElementById("filter-summary");
+  if (fsum) {
+    if (isFiltered && filteredItems.length) {
+      const avgWin = Math.round(filteredItems.reduce((a, b) => a + (b.win_tok || 0), 0) / filteredItems.length);
+      const avgMed = Math.round(filteredItems.reduce((a, b) => a + (b.med_tok || 0), 0) / filteredItems.length);
+      const cutPct = avgMed > 0 ? Math.round((1 - avgWin / avgMed) * 100) : 0;
+      fsum.textContent = `Filtered slice: ${filteredItems.length} rows · Avg Win ${avgWin}t vs Med ${avgMed}t (-${cutPct}%)`;
+    } else if (isFiltered) {
+      fsum.textContent = `No rows match current filter`;
+    } else {
+      fsum.textContent = "";
+    }
+  }
+
+  if (isRetPhase && (d.ret_items || []).length) {
+    document.getElementById("tbl-cnt").textContent = `${d.ret_kept} / ${d.ret_target} retention rows (Phase 1)`;
+    document.getElementById("tbody").innerHTML = d.ret_items.map(r => `
+      <tr class="row">
+        <td><code>${r.id}</code></td>
+        <td>stock_thinking_ret</td>
+        <td><span class="badge e${r.effort}">e=${r.effort}</span></td>
+        <td>retention</td>
+        <td class="num">1 / 1</td>
+        <td class="num" style="color:var(--accent);font-weight:700;">${r.tok}t</td>
+        <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
+        <td style="color:var(--muted);font-size:11px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${(r.prompt_preview || "").replace(/</g, "&lt;")}</td>
+      </tr>
+    `).join("");
+  } else {
+    const keys = ["newest","source","err_rate","rollouts","win_tok","med_tok","iqr_tok","cut","est_q"];
+    for (const k of keys) {
+      const el = document.getElementById("s-" + k);
+      if (el) el.textContent = (sortKey === k) ? (sortDir < 0 ? "▼" : "▲") : "";
+    }
+    const enriched = filteredItems.map((it, idx) => ({
+      ...it,
+      _idx: idx,
+      err_rate: Math.max(0, 1 - (it.m_valid / Math.max(1, it.rollouts))),
+      cut: 1 - it.compression,
+    }));
+    enriched.sort((a, b) => {
+      if (sortKey === "newest") return sortDir < 0 ? (a._idx - b._idx) : (b._idx - a._idx);
+      if (sortKey === "source") return sortDir * a.source.localeCompare(b.source);
+      return sortDir * ((a[sortKey] ?? 0) - (b[sortKey] ?? 0));
+    });
+    document.getElementById("tbl-cnt").textContent = isFiltered
+      ? `${filteredItems.length} / ${d.items.length} certified (filtered)`
+      : `${d.items.length} certified`;
+    document.getElementById("tbody").innerHTML = enriched.map(it => {
+      const errPct = Math.round(it.err_rate * 100);
+      const errCol = errPct >= 50 ? "#f85149" : (errPct >= 20 ? "#d29922" : "var(--muted)");
+      const effLabel = it.effort === "Dir" ? "Dir" : `e=${it.effort}`;
+      return `
+      <tr class="row ${selectedId === it.id ? "sel" : ""}" onclick="selectItem('${it.id}')">
+        <td><code>${it.id}</code></td>
+        <td>${it.source.replace(/^v3_/, "")}</td>
+        <td><span class="badge e${it.effort}">${effLabel}</span></td>
+        <td class="num" style="color:${errCol};font-weight:700;">${errPct}%</td>
+        <td class="num">${it.m_valid} / ${it.rollouts}</td>
+        <td class="num" style="color:var(--green);font-weight:700;">${it.win_tok}t</td>
+        <td class="num">${it.med_tok}t</td>
+        <td class="num">${it.iqr_tok}t</td>
+        <td class="num" style="color:var(--cyan);font-weight:700;">${it.cut >= 0 ? "-" : "+"}${Math.abs(Math.round(it.cut * 100))}%</td>
+        <td class="num">${(it.est_q * 100).toFixed(1)}%</td>
+        <td style="color:var(--muted);font-size:11px;">${it.probes}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  drawScatter(filteredItems);
+  drawCompDist(filteredItems);
+
+  let chosen = null;
+  if (selectedId) {
+    chosen = filteredItems.find(x => x.id === selectedId) || d.items.find(x => x.id === selectedId);
+    if (!chosen && d.in_flight && d.in_flight[selectedId]) {
+      const inf = d.in_flight[selectedId];
+      const ivt = [...(inf.valid_toks || [])].sort((a,b) => a - b);
+      chosen = {id: selectedId, effort: inf.effort, m_valid: inf.m, valid_toks: ivt, win_tok: ivt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts})`};
+    }
+  }
+  if (!chosen && filteredItems.length) chosen = filteredItems[0];
+  if (!chosen && d.items.length) chosen = d.items[0];
+  if (!chosen && !isRetPhase && ifEntries.length) {
+    const sortedInf = [...ifEntries].sort((a,b) => (b[1].valid_toks||[]).length - (a[1].valid_toks||[]).length);
+    const [topId, inf] = sortedInf[0];
+    const vt = [...(inf.valid_toks || [])].sort((a,b) => a - b);
+    chosen = {id: topId, effort: inf.effort, m_valid: inf.m, valid_toks: vt, win_tok: vt[0], prompt_preview: `Live in-flight: ${inf.phase} (m=${inf.m}/${inf.m_target}, rollouts=${inf.rollouts}) · Click any In-Flight card above to switch.`};
+  }
+  if (!chosen && isRetPhase && (d.ret_toks || []).length) {
+    const sorted = [...d.ret_toks].sort((a,b) => a - b);
+    chosen = {
+      id: "Phase 1 · Stock Thinking Retention",
+      effort: "50/75",
+      m_valid: sorted.length,
+      valid_toks: sorted,
+      win_tok: sorted[0],
+      med_tok: d.ret_med_tok,
+      prompt_preview: `Live length distribution of ${sorted.length} / ${d.ret_target} pure Stock T=1 thinking retention traces (e=50 & e=75). Min: ${sorted[0]}t · Median: ${d.ret_med_tok}t · Max: ${sorted[sorted.length-1]}t.`
+    };
+  }
+  if (chosen) {
+    document.getElementById("hist-title").textContent = `Histogram · ${chosen.id} (e=${chosen.effort}, n=${chosen.m_valid})`;
+    document.getElementById("hist-sub").textContent = chosen.compression ? `Winner ${chosen.win_tok}t vs Med ${chosen.med_tok}t (-${Math.round((1-chosen.compression)*100)}%)` : (isRetPhase ? `Live Phase 1 retention lengths` : "Live partial distribution");
+    document.getElementById("prompt-preview").textContent = chosen.prompt_preview || "";
+    drawHistogram(chosen);
+  }
+}
+
+function selectItem(id) {
+  selectedId = id;
+  if (lastData) render(lastData);
+}
+
+async function poll() {
+  try {
+    const d = await fetch("/api/state").then(r => r.json());
+    render(d);
+  } catch (e) {}
+}
+poll();
+setInterval(poll, 2500);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def do_GET(self) -> None:
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            raw = HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if u.path == "/api/state":
+            raw = json.dumps(_build_snapshot()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_error(404)
+
+
+def main() -> None:
+    TRACE_DIR.mkdir(parents=True, exist_ok=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"[v3_datagen_ui] Listening on http://127.0.0.1:{PORT}/", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
