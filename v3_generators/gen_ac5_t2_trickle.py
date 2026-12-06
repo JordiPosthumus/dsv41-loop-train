@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Polite `2+2`-Slot StarGate-Yielding On-Policy `T=2` (`AC-5`) Deep-Wilks Trace Factory (`gen_ac5_t2_trickle.py`).
+"""Polite Half-Ring (`8+8`-Slot) StarGate-Yielding On-Policy `T=2` (`AC-5`) Deep-Wilks Trace Factory (`gen_ac5_t2_trickle.py`).
 
 Generates 100% clean-room MIT on-policy `T=2` (`adapter-candidate-5`, `effort = 75`, `drop_thinking = False`)
-SFT winners (`L_(1)`) and `<think>`-masked DPO pairs across 3 highest-ROI frontier buckets (`9 : 7 : 4` mix):
-  - Bucket 1 (45%): Hard AtCoder ARC/ABC-F/G Style Stdin-Stdout Invariant, Constructive & Combinatorics
-                    (verified against N >= 50,000 TLE stress tests + property checkers so O(N^2) cannot cheat L_(1)!)
-  - Bucket 2 (35%): Hardened Multi-Turn Native `<|DSML|>` Multi-File Repo Bugfixes
-                    (SHA-256 immutable `tests/`, `last_test_turn > last_edit_turn`, `max_tokens=8192`, `drop_thinking=False`)
-  - Bucket 3 (20%): 0%-Lucky-Guess Graduate Science (`QM / StatMech / Electrodynamics / PhysChem / QuantGen`)
-                    (16 randomized off-symmetry physical parameter points verified at `rtol = 1e-8, atol = 1e-11`)
+SFT winners (`L_(1)`) and `<think>`-masked DPO pairs across 3 highest-ROI frontier buckets (`3 : 2 : 1` schedule):
+  - Bucket 1 (12 tasks): Hard AtCoder ARC/ABC-F/G Style Stdin-Stdout Invariant, Constructive & Combinatorics
+                         (verified against N >= 50,000 TLE stress tests + property checkers so O(N^2) cannot cheat L_(1)!)
+  - Bucket 2 (24 tasks): Hardened Multi-Turn Native `<|DSML|>` Multi-File Repo Bugfixes
+                         (SHA-256 immutable `tests/`, `last_test_turn > last_edit_turn`, `max_tokens=8192`, `drop_thinking=False`)
+  - Bucket 3 (12 tasks): 0%-Lucky-Guess Graduate Science (`QM / StatMech / Electrodynamics / PhysChem / QuantGen`)
+                         (16 randomized off-symmetry physical parameter points verified at `rtol = 1e-8, atol = 1e-11`)
 
 Two-Stage Deep Wilks Funnel (Jordi's Intuition):
   - Stage A (`4`-rollout probe): If `4/4` pass in `< 900` tokens with `max/min < 1.30`, skip as unimodal easy slop.
-  - Stage B (`m = 16` valid passes, up to `24` rollouts, early binomial abort if `0/10`): Locks in true bottom-6%
-    optimal insight branch `L_(1)` + prompt-matched `<think>`-masked DPO contrast pair (`L_(1)` vs bloated/failed twin).
+  - Stage B (`m = 16` valid passes, up to `24` rollouts, early binomial abort if `0/10`): Escalates in parallel `8`-slot
+    waves per ring, locking in true bottom-6% optimal insight branch `L_(1)` + prompt-matched `<think>`-masked DPO pair.
 
 Polite StarGate Guardrail:
-  - Max `2` concurrent requests on Ring 1 (`:18091`) + `2` on Ring 2 (`:18092`).
-  - Scrapes `/metrics` before EVERY request (and every multi-turn step): yields immediately whenever external
-    StarGate active requests on a ring `>= 3` or total `running + waiting >= 14`.
+  - Runs 2 concurrent ring-pinned lanes (`R1` on `:18091`, `R2` on `:18092`) up to `--slots-per-ring 8` (`16/32` = 50% capacity).
+  - Scrapes `/metrics` before EVERY request (and every multi-turn step): dynamically caps per-ring dispatches at
+    `min(slots_per_ring, 14 - external_active)` so every active ring always retains `>= 2` free slots for StarGate.
 
 License: MIT.
 """
@@ -1630,12 +1630,13 @@ def _exec_repo_tool_hardened(td: Path, tool: str, call: dict[str, Any], test_has
 # ============================================================================
 
 class PoliteRingPool:
-    def __init__(self, ports: tuple[int, ...] = (18091, 18092), slots_per_ring: int = 2, yield_at_external: int = 3):
+    def __init__(self, ports: tuple[int, ...] = (18091, 18092), slots_per_ring: int = 8, max_ring_active: int = 14):
         self.ports = ports
         self.slots_per_ring = slots_per_ring
-        self.yield_at_external = yield_at_external
+        self.max_ring_active = max_ring_active  # Standing Rule #5: keep >= 2 free slots/ring out of 16
         self.sems = {p: asyncio.Semaphore(slots_per_ring) for p in ports}
         self.inflight = {p: 0 for p in ports}
+        self.external_est = {p: 0 for p in ports}
         self._rr = 0
         self._metrics_cache: dict[int, tuple[float, bool, int]] = {}
 
@@ -1667,23 +1668,27 @@ class PoliteRingPool:
         while True:
             chosen = None
             for idx, p in enumerate(order):
-                if idx > 0 and waited < 12.0:
-                    continue  # Keep prefix KV-cache affinity unless preferred ring is busy > 12s
+                if idx > 0 and waited < 20.0:
+                    continue  # Preserve per-ring prefix KV-cache affinity unless preferred ring is saturated > 20s
                 ok, vllm_active = await asyncio.to_thread(self._probe_ring, p)
                 ext = max(0, vllm_active - self.inflight[p])
-                if ok and ext < self.yield_at_external and vllm_active < 14 and self.inflight[p] < self.slots_per_ring:
+                self.external_est[p] = ext
+                allowed_here = min(self.slots_per_ring, max(0, self.max_ring_active - ext))
+                if ok and vllm_active < self.max_ring_active and self.inflight[p] < allowed_here:
                     chosen = p
                     break
             if chosen is None:
-                await asyncio.sleep(2.5 + random.uniform(0.0, 0.8))
-                waited += 2.8
+                await asyncio.sleep(2.0 + random.uniform(0.0, 0.7))
+                waited += 2.3
                 continue
             async with self.sems[chosen]:
                 ok2, vllm_active2 = await asyncio.to_thread(self._probe_ring, chosen)
                 ext2 = max(0, vllm_active2 - self.inflight[chosen])
-                if not ok2 or ext2 >= self.yield_at_external or vllm_active2 >= 14:
-                    await asyncio.sleep(2.5)
-                    waited += 2.5
+                self.external_est[chosen] = ext2
+                allowed2 = min(self.slots_per_ring, max(0, self.max_ring_active - ext2))
+                if not ok2 or vllm_active2 >= self.max_ring_active or self.inflight[chosen] >= allowed2:
+                    await asyncio.sleep(2.0)
+                    waited += 2.0
                     continue
                 self.inflight[chosen] += 1
                 try:
@@ -1933,7 +1938,7 @@ def self_test() -> None:
     )
 
 
-async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring: int = 2) -> None:
+async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring: int = 8) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     bench_grams = build_benchmark_13grams()
     b1_tasks = _build_b1_tasks()
@@ -1951,7 +1956,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                 for inp in t["inputs"]
             ]
 
-    # Interleave 9 : 7 : 4 schedule across B1 (AtCoder Hard), B2 (Multi-File Repo <DSML>), B3 (Graduate Science)
+    # Interleave 3 : 2 : 1 schedule across B1 (AtCoder Hard), B2 (Multi-File Repo <DSML>), B3 (Graduate Science)
     queue: list[tuple[str, dict[str, Any]]] = []
     i1 = i2 = i3 = 0
     while i1 < len(b1_tasks) or i2 < len(REPO24_TASKS) or i3 < len(b3_tasks):
@@ -1976,203 +1981,265 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                 if ln.strip():
                     done_ids.add(json.loads(ln).get("task_id", ""))
 
-    pool = PoliteRingPool(ports=(18091, 18092), slots_per_ring=slots_per_ring, yield_at_external=3)
+    pool = PoliteRingPool(ports=(18091, 18092), slots_per_ring=slots_per_ring, max_ring_active=14)
     stats = {"completed_winners": 0, "dpo_pairs": 0, "skipped_easy_or_zero": 0, "started_at": time.time()}
+    active_lanes: dict[str, dict[str, Any]] = {}
+    io_lock = asyncio.Lock()
 
-    def write_status(cur_id: str, bucket: str, phase: str, valid_toks: list[int], tries: int) -> None:
+    async def flush_status_locked() -> None:
         doc = {
             "updated_at": time.strftime("%H:%M:%S"),
             "policy": "adapter-candidate-5 (T=2, omega=0.0, effort=75)",
             "slots_per_ring": slots_per_ring,
+            "total_slot_budget": slots_per_ring * len(pool.ports),
             "inflight_by_ring": dict(pool.inflight),
+            "external_est_by_ring": dict(pool.external_est),
             "completed_winners": stats["completed_winners"],
             "dpo_pairs": stats["dpo_pairs"],
             "skipped": stats["skipped_easy_or_zero"],
-            "current_task": {
-                "task_id": cur_id,
-                "bucket": bucket,
-                "phase": phase,
-                "m": len(valid_toks),
-                "m_target": m_target,
-                "rollouts_done": tries,
-                "valid_toks": sorted(valid_toks),
-            },
+            "active_lanes": dict(active_lanes),
         }
         tmp = status_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         tmp.replace(status_path)
-        # Also mirror in-flight card to v3_traces/ac5_trickle_live_status.json for Data-Gen Studio (:8767)
         try:
             ui_st = REPO_ROOT / "v3_traces" / "ac5_trickle_live_status.json"
             ui_tmp = ui_st.with_suffix(".tmp")
+            in_flight_cards = {
+                f"[AC-5 {ln_lbl} | {info['bucket'].upper()}] {info['task_id']}": {
+                    "kind": f"ac5_{info['bucket']}",
+                    "effort": 75,
+                    "phase": f"{info['phase']} | ring_slots={pool.inflight.get(18091 if ln_lbl == 'R1' else 18092, 0)}/{slots_per_ring}",
+                    "m": info["m"],
+                    "m_target": info["m_target"],
+                    "rollouts": info["rollouts_done"],
+                    "valid_toks": info["valid_toks"],
+                }
+                for ln_lbl, info in active_lanes.items()
+            }
             ui_tmp.write_text(json.dumps({
                 "updated_at": time.time(),
-                "in_flight": {
-                    f"[AC-5 T=2 | {bucket.upper()}] {cur_id}": {
-                        "kind": f"ac5_{bucket}",
-                        "effort": 75,
-                        "phase": phase,
-                        "m": len(valid_toks),
-                        "m_target": m_target,
-                        "rollouts": tries,
-                        "valid_toks": sorted(valid_toks),
-                    }
-                },
+                "in_flight": in_flight_cards,
             }, indent=1), encoding="utf-8")
             ui_tmp.replace(ui_st)
         except Exception:
             pass
 
-    print(f"[ac5-trickle] Starting polite {slots_per_ring}+{slots_per_ring}-slot Deep-Wilks (m={m_target}) over {len(queue)} clean-room tasks -> {OUT_DIR}", flush=True)
+    async def write_status(lane_label: str, cur_id: str | None, bucket: str, phase: str, valid_toks: list[int], tries: int) -> None:
+        async with io_lock:
+            if cur_id is None:
+                active_lanes.pop(lane_label, None)
+            else:
+                active_lanes[lane_label] = {
+                    "task_id": cur_id,
+                    "bucket": bucket,
+                    "phase": phase,
+                    "m": len(valid_toks),
+                    "m_target": m_target,
+                    "rollouts_done": tries,
+                    "valid_toks": sorted(valid_toks),
+                }
+            await flush_status_locked()
+
+    task_q: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+    for bucket, task in queue:
+        tid = task["task_id"] if bucket == "b2" else task["id"]
+        if tid not in done_ids:
+            task_q.put_nowait((bucket, task))
+
+    print(
+        f"[ac5-trickle] Starting parallel {slots_per_ring}+{slots_per_ring}-slot ({slots_per_ring * 2}/32 half-ring budget) "
+        f"Deep-Wilks (m={m_target}) over {task_q.qsize()} remaining clean-room tasks -> {OUT_DIR}",
+        flush=True,
+    )
 
     async with httpx.AsyncClient() as client:
-        for bucket, task in queue:
-            tid = task["task_id"] if bucket == "b2" else task["id"]
-            if tid in done_ids:
-                continue
-            pref_port = pool.pick_preferred_port()
-            passes: list[dict[str, Any]] = []
-            fails: list[dict[str, Any]] = []
-            tries = 0
+        async def lane_worker(lane_label: str, pref_port: int) -> None:
+            while True:
+                try:
+                    bucket, task = task_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    await write_status(lane_label, None, "", "idle", [], 0)
+                    return
 
-            async def one_try() -> dict[str, Any] | None:
-                if bucket == "b2":
-                    return await sample_repo_episode(client, pool, task, preferred_port=pref_port)
-                return await sample_single_turn_rollout(
-                    client, pool, task, bucket=bucket, ref_outputs=b1_refs.get(tid), preferred_port=pref_port
-                )
+                tid = task["task_id"] if bucket == "b2" else task["id"]
+                passes: list[dict[str, Any]] = []
+                fails: list[dict[str, Any]] = []
+                tries = 0
 
-            # --- STAGE A: 4-Rollout Gate ---
-            write_status(tid, bucket, "Stage A: 4-rollout gate", [], 0)
-            probe_res = await asyncio.gather(*[one_try() for _ in range(4)])
-            for r in probe_res:
-                if r is None:
-                    continue
-                tries += 1
-                (passes if r["passed"] else fails).append(r)
+                async def one_try() -> dict[str, Any] | None:
+                    if bucket == "b2":
+                        return await sample_repo_episode(client, pool, task, preferred_port=pref_port)
+                    return await sample_single_turn_rollout(
+                        client, pool, task, bucket=bucket, ref_outputs=b1_refs.get(tid), preferred_port=pref_port
+                    )
 
-            ptoks = [x["completion_tokens"] for x in passes]
-            if len(passes) == 4 and max(ptoks) < 900 and (max(ptoks) / max(1, min(ptoks))) < 1.30:
-                with skip_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps({"task_id": tid, "bucket": bucket, "reason": "unimodal_easy_slop", "probe_toks": ptoks}) + "\n")
-                stats["skipped_easy_or_zero"] += 1
-                print(f"[ac5-trickle] SKIP easy unimodal {tid}: {ptoks}", flush=True)
-                continue
-
-            # --- STAGE B: Deep Wilks Escalation up to m_target = 16 passes (max_rollouts = 24) ---
-            while len(passes) < m_target and tries < max_rollouts:
-                if tries >= 10 and len(passes) == 0:
-                    break  # Binomial early stop on 0/10
-                batch_n = min(2, max_rollouts - tries)
-                write_status(tid, bucket, f"Stage B: Deep Wilks ({len(passes)}/{m_target} passes)", [x["completion_tokens"] for x in passes], tries)
-                batch_res = await asyncio.gather(*[one_try() for _ in range(batch_n)])
-                for r in batch_res:
+                # --- STAGE A: 4-Rollout Gate ---
+                probe_n = min(4, slots_per_ring)
+                await write_status(lane_label, tid, bucket, f"Stage A: {probe_n}-rollout gate", [], 0)
+                probe_res = await asyncio.gather(*[one_try() for _ in range(probe_n)])
+                for r in probe_res:
                     if r is None:
                         continue
                     tries += 1
                     (passes if r["passed"] else fails).append(r)
 
-            if len(passes) < 2:
-                with skip_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps({"task_id": tid, "bucket": bucket, "reason": f"insufficient_passes_{len(passes)}_of_{tries}"}) + "\n")
-                stats["skipped_easy_or_zero"] += 1
-                print(f"[ac5-trickle] SKIP {tid}: only {len(passes)}/{tries} passes", flush=True)
-                continue
+                ptoks = [x["completion_tokens"] for x in passes]
+                if len(passes) == probe_n and probe_n >= 4 and max(ptoks) < 900 and (max(ptoks) / max(1, min(ptoks))) < 1.30:
+                    async with io_lock:
+                        with skip_path.open("a", encoding="utf-8") as f:
+                            f.write(json.dumps({"task_id": tid, "bucket": bucket, "reason": "unimodal_easy_slop", "probe_toks": ptoks}) + "\n")
+                        stats["skipped_easy_or_zero"] += 1
+                    print(f"[ac5-trickle][{lane_label}] SKIP easy unimodal {tid}: {ptoks}", flush=True)
+                    task_q.task_done()
+                    continue
 
-            passes.sort(key=lambda x: (x["completion_tokens"], x.get("tool_errors", 0), x.get("turns", 1)))
-            winner = passes[0]
-            all_ptoks = [x["completion_tokens"] for x in passes]
-            med_tok = float(statistics.median(all_ptoks))
+                # --- STAGE B: Deep Wilks Escalation up to m_target = 16 passes (up to slots_per_ring parallel rollouts/wave!) ---
+                while len(passes) < m_target and tries < max_rollouts:
+                    if tries >= 10 and len(passes) == 0:
+                        break  # Binomial early stop on 0/10
+                    batch_n = min(slots_per_ring, max_rollouts - tries)
+                    await write_status(
+                        lane_label,
+                        tid,
+                        bucket,
+                        f"Stage B: Deep Wilks ({len(passes)}/{m_target} passes, wave={batch_n})",
+                        [x["completion_tokens"] for x in passes],
+                        tries,
+                    )
+                    batch_res = await asyncio.gather(*[one_try() for _ in range(batch_n)])
+                    for r in batch_res:
+                        if r is None:
+                            continue
+                        tries += 1
+                        (passes if r["passed"] else fails).append(r)
 
-            sft_rec: dict[str, Any] = {
-                "id": f"ac5_{bucket}_{tid}",
-                "task_id": tid,
-                "bucket": bucket,
-                "source": f"ac5_t2_{bucket}",
-                "split": "train",
-                "license": "MIT",
-                "policy": "adapter-candidate-5-t2",
-                "mode": "think",
-                "effort": 75,
-                "messages": winner["messages"],
-                "meta": {
-                    "completion_tokens": winner["completion_tokens"],
-                    "m_passes": len(passes),
-                    "total_rollouts": tries,
-                    "median_pass_tokens": round(med_tok, 1),
-                    "max_pass_tokens": max(all_ptoks),
-                    "compression_vs_median": round(winner["completion_tokens"] / max(1.0, med_tok), 3),
-                },
-            }
-            if bucket == "b2":
-                sft_rec["tools"] = OPENAI_TOOLS
-                sft_rec["turns"] = winner["turns"]
-            with sft_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(sft_rec) + "\n")
-            stats["completed_winners"] += 1
+                if len(passes) < 2:
+                    async with io_lock:
+                        with skip_path.open("a", encoding="utf-8") as f:
+                            f.write(json.dumps({"task_id": tid, "bucket": bucket, "reason": f"insufficient_passes_{len(passes)}_of_{tries}"}) + "\n")
+                        stats["skipped_easy_or_zero"] += 1
+                    print(f"[ac5-trickle][{lane_label}] SKIP {tid}: only {len(passes)}/{tries} passes", flush=True)
+                    task_q.task_done()
+                    continue
 
-            # --- Bank Prompt-Matched <think>-Masked DPO Pair ---
-            w_tok = winner["completion_tokens"]
-            bloated_fails = [x for x in fails if x["completion_tokens"] >= int(1.20 * w_tok)]
-            bloated_passes = [x for x in passes if x["completion_tokens"] >= int(1.75 * w_tok)]
-            dpo_rec = None
-            if bucket == "b2":
-                if bloated_fails:
-                    neg = max(bloated_fails, key=lambda x: x["completion_tokens"])
-                    dpo_rec = {
-                        "id": f"ac5_dpo_{tid}",
-                        "task_id": tid,
-                        "source": "ac5_t2_b2_repo",
-                        "effort": 75,
-                        "tools": OPENAI_TOOLS,
-                        "dpo_reason": "clean_stop_fail",
-                        "chosen_messages": winner["messages"],
-                        "rejected_messages": neg["messages"],
-                    }
-                elif bloated_passes:
-                    neg = passes[-1]
-                    dpo_rec = {
-                        "id": f"ac5_dpo_{tid}",
-                        "task_id": tid,
-                        "source": "ac5_t2_b2_repo",
-                        "effort": 75,
-                        "tools": OPENAI_TOOLS,
-                        "dpo_reason": "same_outcome_bloated_cost",
-                        "chosen_messages": winner["messages"],
-                        "rejected_messages": neg["messages"],
-                    }
-            else:
-                floor_ok = (w_tok >= 1800) if bucket == "b1" else (w_tok >= 900)
-                if bloated_fails:
-                    neg = max(bloated_fails, key=lambda x: x["completion_tokens"])
-                    dpo_rec = {
-                        "id": f"ac5_dpo_{tid}",
-                        "source": f"ac5_t2_{bucket}",
-                        "effort": 75,
-                        "prompt": task["prompt"],
-                        "chosen": {"content": winner["content"], "reasoning_content": winner["reasoning_content"]},
-                        "rejected_fail": {"content": neg["content"], "reasoning_content": neg["reasoning_content"]},
-                    }
-                elif bloated_passes and floor_ok:
-                    neg = passes[-1]
-                    dpo_rec = {
-                        "id": f"ac5_dpo_{tid}",
-                        "source": f"ac5_t2_{bucket}",
-                        "effort": 75,
-                        "prompt": task["prompt"],
-                        "chosen": {"content": winner["content"], "reasoning_content": winner["reasoning_content"]},
-                        "rejected_long_pass": {"content": neg["content"], "reasoning_content": neg["reasoning_content"]},
-                    }
-            if dpo_rec is not None:
-                with dpo_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(dpo_rec) + "\n")
-                stats["dpo_pairs"] += 1
+                passes.sort(key=lambda x: (x["completion_tokens"], x.get("tool_errors", 0), x.get("turns", 1)))
+                winner = passes[0]
+                all_ptoks = [x["completion_tokens"] for x in passes]
+                med_tok = float(statistics.median(all_ptoks))
 
-            print(
-                f"[ac5-trickle] WINNER {tid} ({bucket}): L_(1)={w_tok}t vs med={med_tok:.0f}t "
-                f"(m={len(passes)}/{tries}, dpo={'YES' if dpo_rec else 'no'})",
-                flush=True,
+                sft_rec: dict[str, Any] = {
+                    "id": f"ac5_{bucket}_{tid}",
+                    "task_id": tid,
+                    "bucket": bucket,
+                    "source": f"ac5_t2_{bucket}",
+                    "split": "train",
+                    "license": "MIT",
+                    "policy": "adapter-candidate-5-t2",
+                    "mode": "think",
+                    "effort": 75,
+                    "messages": winner["messages"],
+                    "meta": {
+                        "completion_tokens": winner["completion_tokens"],
+                        "m_passes": len(passes),
+                        "total_rollouts": tries,
+                        "median_pass_tokens": round(med_tok, 1),
+                        "max_pass_tokens": max(all_ptoks),
+                        "compression_vs_median": round(winner["completion_tokens"] / max(1.0, med_tok), 3),
+                    },
+                }
+                if bucket == "b2":
+                    sft_rec["tools"] = OPENAI_TOOLS
+                    sft_rec["turns"] = winner["turns"]
+
+                # --- Bank Prompt-Matched <think>-Masked DPO Pair ---
+                w_tok = winner["completion_tokens"]
+                bloated_fails = [x for x in fails if x["completion_tokens"] >= int(1.20 * w_tok)]
+                bloated_passes = [x for x in passes if x["completion_tokens"] >= int(1.75 * w_tok)]
+                dpo_rec = None
+                if bucket == "b2":
+                    if bloated_fails:
+                        neg = max(bloated_fails, key=lambda x: x["completion_tokens"])
+                        dpo_rec = {
+                            "id": f"ac5_dpo_{tid}",
+                            "task_id": tid,
+                            "source": "ac5_t2_b2_repo",
+                            "effort": 75,
+                            "tools": OPENAI_TOOLS,
+                            "dpo_reason": "clean_stop_fail",
+                            "chosen_messages": winner["messages"],
+                            "rejected_messages": neg["messages"],
+                        }
+                    elif bloated_passes:
+                        neg = passes[-1]
+                        dpo_rec = {
+                            "id": f"ac5_dpo_{tid}",
+                            "task_id": tid,
+                            "source": "ac5_t2_b2_repo",
+                            "effort": 75,
+                            "tools": OPENAI_TOOLS,
+                            "dpo_reason": "same_outcome_bloated_cost",
+                            "chosen_messages": winner["messages"],
+                            "rejected_messages": neg["messages"],
+                        }
+                else:
+                    floor_ok = (w_tok >= 1800) if bucket == "b1" else (w_tok >= 900)
+                    if bloated_fails:
+                        neg = max(bloated_fails, key=lambda x: x["completion_tokens"])
+                        dpo_rec = {
+                            "id": f"ac5_dpo_{tid}",
+                            "source": f"ac5_t2_{bucket}",
+                            "effort": 75,
+                            "prompt": task["prompt"],
+                            "chosen": {"content": winner["content"], "reasoning_content": winner["reasoning_content"]},
+                            "rejected_fail": {"content": neg["content"], "reasoning_content": neg["reasoning_content"]},
+                        }
+                    elif bloated_passes and floor_ok:
+                        neg = passes[-1]
+                        dpo_rec = {
+                            "id": f"ac5_dpo_{tid}",
+                            "source": f"ac5_t2_{bucket}",
+                            "effort": 75,
+                            "prompt": task["prompt"],
+                            "chosen": {"content": winner["content"], "reasoning_content": winner["reasoning_content"]},
+                            "rejected_long_pass": {"content": neg["content"], "reasoning_content": neg["reasoning_content"]},
+                        }
+
+                async with io_lock:
+                    with sft_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(sft_rec) + "\n")
+                    stats["completed_winners"] += 1
+                    if dpo_rec is not None:
+                        with dpo_path.open("a", encoding="utf-8") as f:
+                            f.write(json.dumps(dpo_rec) + "\n")
+                        stats["dpo_pairs"] += 1
+
+                print(
+                    f"[ac5-trickle][{lane_label}] WINNER {tid} ({bucket}): L_(1)={w_tok}t vs med={med_tok:.0f}t "
+                    f"(m={len(passes)}/{tries}, dpo={'YES' if dpo_rec else 'no'})",
+                    flush=True,
+                )
+                task_q.task_done()
+
+        stop_hb = asyncio.Event()
+
+        async def status_heartbeat() -> None:
+            while not stop_hb.is_set():
+                try:
+                    await asyncio.wait_for(stop_hb.wait(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    async with io_lock:
+                        await flush_status_locked()
+
+        hb_task = asyncio.create_task(status_heartbeat())
+        try:
+            await asyncio.gather(
+                lane_worker("R1", 18091),
+                lane_worker("R2", 18092),
             )
+        finally:
+            stop_hb.set()
+            await hb_task
 
 
 def main() -> None:
@@ -2180,7 +2247,7 @@ def main() -> None:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--m-target", type=int, default=16)
     ap.add_argument("--max-rollouts", type=int, default=24)
-    ap.add_argument("--slots-per-ring", type=int, default=2)
+    ap.add_argument("--slots-per-ring", type=int, default=8)
     args = ap.parse_args()
     if args.self_test:
         self_test()
