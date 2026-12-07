@@ -125,7 +125,7 @@ def load_mtp_weights(st_path: str | Path) -> tuple[np.ndarray, np.ndarray | None
     return w_orig, main_norm_w
 
 
-def _extract_aux_concat(
+def _extract_aux_pair(
     model: Any,
     rows: list[dict[str, Any]],
     *,
@@ -133,8 +133,8 @@ def _extract_aux_concat(
     scale: float,
     omega: float = 0.0,
     cd_ref: str = "prev",
-) -> list[np.ndarray]:
-    """Run LoopModel forward from boundary-20 entries and capture mean-collapsed outputs of L36, L37, L38."""
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Shared-stem single forward pass capturing (stock T=1, looped T=depth) aux concat [L36, L37, L38] (~2x faster)."""
     import mlx.core as mx
     from exl3_mlx import loop as LP
 
@@ -148,56 +148,55 @@ def _extract_aux_concat(
         h_nxt, p_nxt, _ = layer.forward(h_cur, p_cur, lmap.get(L, {}), state)
         return h_nxt, p_nxt
 
-    # 1. Prelude (layers < core_start, stock)
+    def run_coda_capture(h_in, p_in, sel_in, cmap) -> list[np.ndarray]:
+        state["selected"] = list(sel_in)
+        hc, pc = h_in, p_in
+        cap: dict[int, list[np.ndarray]] = {L: [] for L in AUX_LAYER_INDICES}
+        for L in model.coda:
+            hc, pc = run_layer(L, hc, pc, cmap)
+            if L in cap:
+                for h_r in hc:
+                    col = mx.mean(h_r.astype(mx.float32), axis=-2).astype(mx.bfloat16).astype(mx.float32)
+                    mx.eval(col)
+                    cap[L].append(np.asarray(col, dtype=np.float32))
+        return [np.concatenate([cap[L][i] for L in AUX_LAYER_INDICES], axis=-1) for i in range(len(rows))]
+
     for L in model.prelude:
         hs, pres = run_layer(L, hs, pres, {})
     anchor = (hs, pres)
     sel0 = list(state["selected"])
 
-    # 2. Core pass 0 (stock)
     state["selected"] = list(sel0)
     for L in model.core:
         hs, pres = run_layer(L, hs, pres, {})
-    s0_h = hs
+    s0_h, s0_p = hs, pres
+    sel_p0 = list(state["selected"])
 
-    # 3. Core passes 1..depth-1 (adapted)
-    if depth >= 2:
-        prev_h = s0_h
-        s_prev = s0_h
-        for p in range(1, depth):
-            s_prev = prev_h
-            q = model._q(p)
-            e = model.loop["entry"][q]
-            hs = [
-                LP.entry_forward(anchor[0][r], prev_h[r], e, zero=model._zero[q], delta_rms_match=drm)
-                for r in range(len(prev_h))
-            ]
-            pres = anchor[1]
-            state["selected"] = list(sel0)
-            for L in model.core:
-                hs, pres = run_layer(L, hs, pres, model.loop["core_lora"])
-            prev_h = hs
-        if omega != 0.0:
-            ref_list = s0_h if cd_ref == "first" else s_prev
-            hs = [LP.loop_cd(h_f, r_h, omega) for h_f, r_h in zip(hs, ref_list)]
+    stock_out = run_coda_capture(s0_h, s0_p, sel_p0, {})
+    if depth < 2:
+        return stock_out, stock_out
 
-    # 4. Coda (L36..39), capturing mean-collapsed 4-stream outputs at L36, L37, L38 (matching spark_ds41 mhc.collapse)
-    coda_lmap = model.loop["coda_lora"] if depth >= 2 else {}
-    captured: dict[int, list[np.ndarray]] = {L: [] for L in AUX_LAYER_INDICES}
-    for L in model.coda:
-        hs, pres = run_layer(L, hs, pres, coda_lmap)
-        if L in captured:
-            for h_r in hs:
-                # h_r has shape [seq_len, hc_mult=4, hidden=5120] -> FP32 uniform mean rounded to BF16 matches mhc.collapse
-                col = mx.mean(h_r.astype(mx.float32), axis=-2).astype(mx.bfloat16).astype(mx.float32)
-                mx.eval(col)
-                captured[L].append(np.asarray(col, dtype=np.float32))
-
-    out: list[np.ndarray] = []
-    for i in range(len(rows)):
-        cat = np.concatenate([captured[L][i] for L in AUX_LAYER_INDICES], axis=-1)
-        out.append(cat)
-    return out
+    prev_h = s0_h
+    s_prev = s0_h
+    for p in range(1, depth):
+        s_prev = prev_h
+        q = model._q(p)
+        e = model.loop["entry"][q]
+        hs = [
+            LP.entry_forward(anchor[0][r], prev_h[r], e, zero=model._zero[q], delta_rms_match=drm)
+            for r in range(len(prev_h))
+        ]
+        pres = anchor[1]
+        state["selected"] = list(sel0)
+        for L in model.core:
+            hs, pres = run_layer(L, hs, pres, model.loop["core_lora"])
+        prev_h = hs
+    sel_pl = list(state["selected"])
+    if omega != 0.0:
+        ref_list = s0_h if cd_ref == "first" else s_prev
+        hs = [LP.loop_cd(h_f, r_h, omega) for h_f, r_h in zip(hs, ref_list)]
+    loop_out = run_coda_capture(hs, pres, sel_pl, model.loop["coda_lora"])
+    return stock_out, loop_out
 
 
 def solve_ridge_refit(
@@ -336,8 +335,9 @@ def main() -> None:
     cal_tokens = 0
     for r in cal_rows:
         s0_pos = max(0, int(r.get("loss_start", 1)) - 1)
-        xs = _extract_aux_concat(model, [r], depth=1, scale=args.scale, omega=0.0, cd_ref=args.cd_ref)[0][s0_pos:].astype(np.float64)
-        xl = _extract_aux_concat(model, [r], depth=args.depth, scale=args.scale, omega=args.omega, cd_ref=args.cd_ref)[0][s0_pos:].astype(np.float64)
+        s_pair, l_pair = _extract_aux_pair(model, [r], depth=args.depth, scale=args.scale, omega=args.omega, cd_ref=args.cd_ref)
+        xs = s_pair[0][s0_pos:].astype(np.float64)
+        xl = l_pair[0][s0_pos:].astype(np.float64)
         xtx += xl.T @ xl
         xt_diff += xl.T @ (xs - xl)
         cal_tokens += xl.shape[0]
@@ -351,8 +351,9 @@ def main() -> None:
     val_xl, val_xs = [], []
     for r in val_rows:
         s0_pos = max(0, int(r.get("loss_start", 1)) - 1)
-        val_xs.append(_extract_aux_concat(model, [r], depth=1, scale=args.scale, omega=0.0, cd_ref=args.cd_ref)[0][s0_pos:])
-        val_xl.append(_extract_aux_concat(model, [r], depth=args.depth, scale=args.scale, omega=args.omega, cd_ref=args.cd_ref)[0][s0_pos:])
+        s_pair, l_pair = _extract_aux_pair(model, [r], depth=args.depth, scale=args.scale, omega=args.omega, cd_ref=args.cd_ref)
+        val_xs.append(s_pair[0][s0_pos:])
+        val_xl.append(l_pair[0][s0_pos:])
     vx_l = np.concatenate(val_xl, axis=0)
     vx_s = np.concatenate(val_xs, axis=0)
     val_metrics = evaluate_alignment(vx_l, vx_s, w_orig, w_new, main_norm_w=main_norm_w)

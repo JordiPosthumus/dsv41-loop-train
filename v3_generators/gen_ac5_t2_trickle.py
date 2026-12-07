@@ -1697,7 +1697,7 @@ class PoliteRingPool:
                     r = await client.post(
                         f"http://127.0.0.1:{chosen}/v1/chat/completions",
                         json=payload,
-                        timeout=600.0,
+                        timeout=2400.0,
                     )
                     if r.status_code != 200:
                         return None
@@ -1740,14 +1740,28 @@ async def sample_single_turn_rollout(
     if not d:
         return None
     ch = (d.get("choices") or [{}])[0]
+    comp_tok = int((d.get("usage") or {}).get("completion_tokens") or 0)
     if ch.get("finish_reason") != "stop":
-        return None
+        return {
+            "passed": False,
+            "reason": f"finish_reason_{ch.get('finish_reason')}",
+            "completion_tokens": comp_tok,
+            "content": "",
+            "reasoning_content": "",
+            "messages": msgs,
+        }
     msg = ch.get("message") or {}
     content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
-    comp_tok = int((d.get("usage") or {}).get("completion_tokens") or 0)
     if not content or not reasoning or comp_tok < 40:
-        return None
+        return {
+            "passed": False,
+            "reason": "finish_reason_empty_or_short",
+            "completion_tokens": comp_tok,
+            "content": content,
+            "reasoning_content": reasoning,
+            "messages": msgs,
+        }
     code = extract_python_code(content)
     if bucket == "b1":
         passed, reason = await asyncio.to_thread(verify_b1_code, task, code or "", ref_outputs or [])
@@ -1965,7 +1979,15 @@ def self_test() -> None:
     )
 
 
-async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring: int = 8) -> None:
+async def run_trickle(
+    m_target: int = 16,
+    max_rollouts: int = 24,
+    slots_per_ring: int = 8,
+    ports: tuple[int, ...] = (18091, 18092),
+    lanes_per_ring: int = 1,
+    policy_id: str = "adapter-candidate-5-t2",
+    policy_desc: str = "adapter-candidate-5 (T=2, omega=0.0, effort=75)",
+) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     bench_grams = build_benchmark_13grams()
     b1_tasks = _build_b1_tasks()
@@ -2027,7 +2049,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
         except Exception:
             pass
 
-    pool = PoliteRingPool(ports=(18091, 18092), slots_per_ring=slots_per_ring, max_ring_active=14)
+    pool = PoliteRingPool(ports=ports, slots_per_ring=slots_per_ring, max_ring_active=14)
     stats = {
         "completed_winners": n_sft_existing,
         "dpo_pairs": n_dpo_existing,
@@ -2035,6 +2057,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
         "started_at": prev_started,
     }
     active_lanes: dict[str, dict[str, Any]] = {}
+    lane_ports: dict[str, int] = {}
     io_lock = asyncio.Lock()
 
     async def flush_status_locked() -> None:
@@ -2042,8 +2065,10 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
             "updated_at": time.strftime("%H:%M:%S"),
             "updated_epoch": time.time(),
             "started_at": stats["started_at"],
-            "policy": "adapter-candidate-5 (T=2, omega=0.0, effort=75)",
+            "policy": policy_desc,
+            "ports": list(pool.ports),
             "slots_per_ring": slots_per_ring,
+            "lanes_per_ring": lanes_per_ring,
             "total_slot_budget": slots_per_ring * len(pool.ports),
             "inflight_by_ring": dict(pool.inflight),
             "external_est_by_ring": dict(pool.external_est),
@@ -2058,11 +2083,12 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
         try:
             ui_st = REPO_ROOT / "v3_traces" / "ac5_trickle_live_status.json"
             ui_tmp = ui_st.with_suffix(".tmp")
+            short_pol = "AC-6" if "6" in policy_id else "AC-5"
             in_flight_cards = {
-                f"[AC-5 {ln_lbl} | {info['bucket'].upper()}] {info['task_id']}": {
+                f"[{short_pol} {ln_lbl} | {info['bucket'].upper()}] {info['task_id']}": {
                     "kind": f"ac5_{info['bucket']}",
                     "effort": 75,
-                    "phase": f"{info['phase']} | ring_slots={pool.inflight.get(18091 if ln_lbl == 'R1' else 18092, 0)}/{slots_per_ring}",
+                    "phase": f"{info['phase']} | ring_slots={pool.inflight.get(lane_ports.get(ln_lbl, pool.ports[0]), 0)}/{slots_per_ring}",
                     "m": info["m"],
                     "m_target": info["m_target"],
                     "rollouts": info["rollouts_done"],
@@ -2101,13 +2127,16 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
             task_q.put_nowait((bucket, task))
 
     print(
-        f"[ac5-trickle] Starting parallel {slots_per_ring}+{slots_per_ring}-slot ({slots_per_ring * 2}/32 cluster budget) "
-        f"Deep-Wilks (m={m_target}) over {task_q.qsize()} remaining clean-room tasks -> {OUT_DIR}",
+        f"[ac5-trickle] Starting ports={pool.ports} slots_per_ring={slots_per_ring} lanes_per_ring={lanes_per_ring} "
+        f"policy={policy_id} Deep-Wilks (m={m_target}) over {task_q.qsize()} remaining clean-room tasks -> {OUT_DIR}",
         flush=True,
     )
 
-    async with httpx.AsyncClient() as client:
+    wave_cap = max(4, (slots_per_ring + max(1, lanes_per_ring) - 1) // max(1, lanes_per_ring))
+
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=64, max_keepalive_connections=32)) as client:
         async def lane_worker(lane_label: str, pref_port: int) -> None:
+            lane_ports[lane_label] = pref_port
             while True:
                 try:
                     bucket, task = task_q.get_nowait()
@@ -2131,8 +2160,10 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                 probe_n = 4
                 await write_status(lane_label, tid, bucket, f"Stage A: {probe_n}-rollout gate", [], 0)
                 probe_res = await asyncio.gather(*[one_try() for _ in range(probe_n)])
+                none_errs = 0
                 for r in probe_res:
                     if r is None:
+                        none_errs += 1
                         continue
                     tries += 1
                     (passes if r["passed"] else fails).append(r)
@@ -2147,11 +2178,11 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                     task_q.task_done()
                     continue
 
-                # --- STAGE B: Deep Wilks Escalation up to m_target = 16 passes (up to slots_per_ring parallel rollouts/wave!) ---
-                while len(passes) < m_target and tries < max_rollouts:
+                # --- STAGE B: Deep Wilks Escalation up to m_target = 16 passes ---
+                while len(passes) < m_target and tries < max_rollouts and none_errs < 12:
                     if tries >= 10 and len(passes) == 0:
                         break  # Binomial early stop on 0/10
-                    batch_n = min(slots_per_ring, max_rollouts - tries)
+                    batch_n = min(wave_cap, max_rollouts - tries)
                     await write_status(
                         lane_label,
                         tid,
@@ -2163,6 +2194,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                     batch_res = await asyncio.gather(*[one_try() for _ in range(batch_n)])
                     for r in batch_res:
                         if r is None:
+                            none_errs += 1
                             continue
                         tries += 1
                         (passes if r["passed"] else fails).append(r)
@@ -2194,7 +2226,7 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
                     "source": f"ac5_t2_{bucket}",
                     "split": "train",
                     "license": "MIT",
-                    "policy": "adapter-candidate-5-t2",
+                    "policy": policy_id,
                     "mode": "think",
                     "effort": 75,
                     "messages": winner["messages"],
@@ -2300,10 +2332,13 @@ async def run_trickle(m_target: int = 16, max_rollouts: int = 24, slots_per_ring
 
         hb_task = asyncio.create_task(status_heartbeat())
         try:
-            await asyncio.gather(
-                lane_worker("R1", 18091),
-                lane_worker("R2", 18092),
-            )
+            workers = []
+            for p in pool.ports:
+                rtag = "R1" if p == 18091 else ("R2" if p == 18092 else f"P{p}")
+                for k in range(max(1, lanes_per_ring)):
+                    lbl = rtag if lanes_per_ring == 1 else f"{rtag}_{chr(ord('a') + k)}"
+                    workers.append(lane_worker(lbl, p))
+            await asyncio.gather(*workers)
         finally:
             stop_hb.set()
             await hb_task
@@ -2315,11 +2350,26 @@ def main() -> None:
     ap.add_argument("--m-target", type=int, default=16)
     ap.add_argument("--max-rollouts", type=int, default=24)
     ap.add_argument("--slots-per-ring", type=int, default=8)
+    ap.add_argument("--ports", default="18091,18092", help="Comma-separated ring ports (e.g. 18091)")
+    ap.add_argument("--lanes-per-ring", type=int, default=1, help="Concurrent task workers per ring sharing slots_per_ring")
+    ap.add_argument("--policy-id", default="adapter-candidate-5-t2")
+    ap.add_argument("--policy-desc", default="adapter-candidate-5 (T=2, omega=0.0, effort=75)")
     args = ap.parse_args()
     if args.self_test:
         self_test()
         return
-    asyncio.run(run_trickle(m_target=args.m_target, max_rollouts=args.max_rollouts, slots_per_ring=args.slots_per_ring))
+    ports_tup = tuple(int(x.strip()) for x in str(args.ports).split(",") if x.strip())
+    asyncio.run(
+        run_trickle(
+            m_target=args.m_target,
+            max_rollouts=args.max_rollouts,
+            slots_per_ring=args.slots_per_ring,
+            ports=ports_tup,
+            lanes_per_ring=args.lanes_per_ring,
+            policy_id=args.policy_id,
+            policy_desc=args.policy_desc,
+        )
+    )
 
 
 if __name__ == "__main__":

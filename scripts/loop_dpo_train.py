@@ -546,6 +546,7 @@ def main() -> None:
     ap.add_argument("--kl-stride", type=int, default=0)
     ap.add_argument("--ckpt-every", type=int, default=30)
     ap.add_argument("--val-every", type=int, default=60, help="Run Golden-Val48 NLL check every N steps (0 disables)")
+    ap.add_argument("--known-stock-t1", type=float, default=0.0, help="Optional known Stock T=1 NLL on Golden-Val48 to skip redundant T=1 pass")
     ap.add_argument("--skip-init-val", action="store_true", help="Skip step-0 Golden-Val when init-ckpt was already evaluated")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--gate-lr-mult", type=float, default=15.0)
@@ -660,32 +661,44 @@ def main() -> None:
                     vr["entry"] = official_idx[vhx]
                     val_rows.append(vr)
 
+    _stock_t1_cached: list[float] = [float(args.known_stock_t1)] if float(args.known_stock_t1) > 0.0 else []
+
     def _run_golden_val(cur_step: int) -> None:
         if not val_rows:
             return
         tv = time.perf_counter()
+        max_t = max(2, int(cfg.max_train_passes))
+        loop_ts = list(range(2, max_t + 1))
+        run_ts = loop_ts if _stock_t1_cached else [1, *loop_ts]
+        full_abl = (cur_step == cfg.steps)
         res = LS.val_nll_multi(
-            model, val_rows, [1, 2, 3], scale=cfg.scale, batch=2, batch_tokens=16384,
-            include_control_t1=True, include_anchor_t2=True,
+            model, val_rows, run_ts, scale=cfg.scale, batch=2, batch_tokens=16384,
+            include_control_t1=full_abl, include_anchor_t2=full_abl,
         )
-        n1 = float(res[1])
-        c1 = float(res["control_t1"])
-        vrec = {
+        if not _stock_t1_cached:
+            _stock_t1_cached.append(float(res[1]))
+        n1 = _stock_t1_cached[0]
+        vrec: dict[str, Any] = {
             "event": "val",
             "step": cur_step,
             "rows": len(val_rows),
-            "nll_by_T": {str(t): round(float(res[t]), 6) for t in (1, 2, 3)},
-            "nll_t1_control": round(c1, 6),
-            "nll_t2_anchor_only": round(float(res["anchor_t2"]), 6),
-            "loop_gain_by_T": {str(t): round(c1 - float(res[t]), 6) for t in (2, 3)},
-            "gain_vs_stock_by_T": {str(t): round(n1 - float(res[t]), 6) for t in (2, 3)},
+            "nll_by_T": {"1": round(n1, 6), **{str(t): round(float(res[t]), 6) for t in loop_ts}},
+            "gain_vs_stock_by_T": {str(t): round(n1 - float(res[t]), 6) for t in loop_ts},
             "t_val_s": round(time.perf_counter() - tv, 1),
         }
+        if full_abl:
+            c1 = float(res["control_t1"])
+            anc2 = float(res["anchor_t2"])
+            vrec["nll_t1_control"] = round(c1, 6)
+            vrec["nll_t2_anchor_only"] = round(anc2, 6)
+            vrec["loop_gain_by_T"] = {str(t): round(c1 - float(res[t]), 6) for t in loop_ts}
+            vrec["state_gain_t2"] = round(anc2 - float(res[2]), 6)
         with log_p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(vrec) + "\n")
+        lg_str = " ".join(f"T{t}={res[t]:.6f}" for t in loop_ts)
+        ctl_str = f"ctl={vrec['nll_t1_control']:.6f} lg={vrec['loop_gain_by_T']['2']:+.6f} " if full_abl else ""
         print(
-            f"[dpo-val step={cur_step:03d}] T1={n1:.6f} ctl={c1:.6f} "
-            f"T2={res[2]:.6f} (lg={c1-res[2]:+.6f}) T3={res[3]:.6f} (lg={c1-res[3]:+.6f}) ({vrec['t_val_s']}s)",
+            f"[dpo-val step={cur_step:03d}] T1={n1:.6f} {ctl_str}{lg_str} ({vrec['t_val_s']}s)",
             flush=True,
         )
 

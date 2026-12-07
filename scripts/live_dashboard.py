@@ -507,7 +507,7 @@ async function refresh() {
       : `Core L24–35 + Coda L36–39 · Lossless MXFP4/MXFP8`;
     document.getElementById('subtitle').textContent = `Updated ${d.now} · ${codaDesc}`;
 
-    const probes = vals.filter(v => v.loop_gain_by_T);
+    const probes = vals.filter(v => v.nll_by_T && v.nll_by_T['2'] !== undefined);
     const probes12 = probes.filter(v => v.event === 'probe_val');
     const vals48 = probes.filter(v => v.event === 'val');
 
@@ -547,10 +547,11 @@ async function refresh() {
     const lp12 = probes12[probes12.length - 1];
     const lp48 = vals48[vals48.length - 1];
     const lp = activePts[activePts.length - 1] || probes[probes.length - 1];
-    const g2 = lp ? lp.loop_gain_by_T['2'] : null;
-    const g3 = lp && lp.loop_gain_by_T ? lp.loop_gain_by_T['3'] : null;
-    const g4 = lp && lp.loop_gain_by_T ? lp.loop_gain_by_T['4'] : null;
-    const st2 = lp && lp.loop_state_gain_by_T ? lp.loop_state_gain_by_T['2'] : null;
+    const lpAbl = [...activePts].reverse().find(v => v.loop_gain_by_T && v.loop_gain_by_T['2'] !== undefined) || lp;
+    const g2 = lpAbl && lpAbl.loop_gain_by_T ? lpAbl.loop_gain_by_T['2'] : null;
+    const g3 = lpAbl && lpAbl.loop_gain_by_T ? lpAbl.loop_gain_by_T['3'] : null;
+    const g4 = lpAbl && lpAbl.loop_gain_by_T ? lpAbl.loop_gain_by_T['4'] : null;
+    const st2 = lpAbl && lpAbl.loop_state_gain_by_T ? lpAbl.loop_state_gain_by_T['2'] : null;
     const gainTitle = hasT4 ? 'T=2 / T=3 / T=4' : (hasT3 ? 'T=2 / T=3' : 'T=2');
     const gainValStr = hasT4
       ? `${signed(g2, 4)} / ${signed(g3, 4)} / ${signed(g4, 4)}`
@@ -641,64 +642,66 @@ async function refresh() {
       document.getElementById('svg-test').innerHTML = `<text x="270" y="122" text-anchor="middle" fill="var(--muted)" font-size="13">${msg}</text>`;
       document.getElementById('svg-val').innerHTML = `<text x="270" y="122" text-anchor="middle" fill="var(--muted)" font-size="13">${msg}</text>`;
     } else {
-      const vxs = [0, ...activePts.map(p => p.step)];
+      const hasInitZero = activePts.length > 0 && activePts[0].step === 0;
+      const vxs = hasInitZero ? activePts.map(p => p.step) : [0, ...activePts.map(p => p.step)];
       const stockRef = activePts[0].nll_by_T['1'];
       document.getElementById('sub-test').textContent =
         `Showing ${activePts.length} ${activeName} checkpoint${activePts.length > 1 ? 's' : ''} · Stock baseline = ${fmt(stockRef, 4)} · hover for exact NLL`;
       document.getElementById('sub-val').textContent =
         `Dashed 0 = Gates=0 (LoRA only) · ↓ below 0 means looping beats LoRA-only (${activePts.length} ${activeName} pts)`;
 
-      const vGridSteps = activePts.map(p => p.step);
+      const vGridSteps = activePts.filter(p => p.step > 0).map(p => p.step);
+      const pad0 = arr => hasInitZero ? arr : [0, ...arr];
 
       const testSeries = [
-        { label: `Gates=0 (${activeTag})`, color: 'var(--warn)', ys: [0, ...activePts.map(p => p.nll_by_T_gates0['2'] - p.nll_by_T['1'])], dash: true, dots: true, w: 1.8 },
-        { label: `T=2 (${activeTag})`, color: 'var(--c1)', ys: [0, ...activePts.map(p => p.nll_by_T['2'] - p.nll_by_T['1'])], dots: true, w: 2.5 },
+        { label: `Gates=0 (${activeTag})`, color: 'var(--warn)', ys: pad0(activePts.map(p => (p.nll_by_T_gates0 && p.nll_by_T_gates0['2'] !== undefined) ? (p.nll_by_T_gates0['2'] - p.nll_by_T['1']) : null)), dash: true, dots: true, w: 1.8 },
+        { label: `T=2 (${activeTag})`, color: 'var(--c1)', ys: pad0(activePts.map(p => p.nll_by_T['2'] - p.nll_by_T['1'])), dots: true, w: 2.5 },
       ];
       if (hasT3) {
-        testSeries.push({ label: `T=3 (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => p.nll_by_T['3'] !== undefined ? (p.nll_by_T['3'] - p.nll_by_T['1']) : null)], dots: true, w: 2.5 });
+        testSeries.push({ label: `T=3 (${activeTag})`, color: 'var(--c3)', ys: pad0(activePts.map(p => p.nll_by_T['3'] !== undefined ? (p.nll_by_T['3'] - p.nll_by_T['1']) : null)), dots: true, w: 2.5 });
       }
       if (hasT4) {
-        testSeries.push({ label: `T=4 (${activeTag})`, color: 'var(--c4)', ys: [0, ...activePts.map(p => p.nll_by_T['4'] !== undefined ? (p.nll_by_T['4'] - p.nll_by_T['1']) : null)], dots: true, w: 2.2 });
+        testSeries.push({ label: `T=4 (${activeTag})`, color: 'var(--c4)', ys: pad0(activePts.map(p => p.nll_by_T['4'] !== undefined ? (p.nll_by_T['4'] - p.nll_by_T['1']) : null)), dots: true, w: 2.2 });
       }
 
       drawSeries('svg-test', vxs, testSeries, null, 0.002, vGridSteps, (idx, st) => {
-        if (idx === 0) {
+        if (!hasInitZero && idx === 0) {
           return `<div class="tip-title"><span>Step 0 (Baseline)</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeTag}</span></div>
             <div class="tip-row"><span class="tip-label">Stock T=1 NLL</span><strong>${fmt(stockRef, 5)}</strong></div>
             <div class="tip-note">Untrained Stock DeepSeek-V4.1 reference (Δ = 0.00000).</div>`;
         }
-        const p = activePts[idx - 1];
+        const p = activePts[hasInitZero ? idx : idx - 1];
         const s1 = p.nll_by_T['1'];
-        const g0 = p.nll_by_T_gates0['2'];
+        const g0 = (p.nll_by_T_gates0 || {})['2'];
         const t2 = p.nll_by_T['2'], t3 = p.nll_by_T['3'], t4 = p.nll_by_T['4'];
         return `
-          <div class="tip-title"><span>Step ${st} (${p.t_val_s ? p.t_val_s.toFixed(0)+'s' : '—'})</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeName}</span></div>
+          <div class="tip-title"><span>Step ${st}${st === 0 ? ' (SFT Init)' : ''} (${p.t_val_s ? p.t_val_s.toFixed(0)+'s' : 'init'})</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeName}</span></div>
           <div class="tip-row"><span class="tip-label">Stock T=1</span><strong>${fmt(s1, 5)}</strong></div>
-          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--warn)"></span>Gates=0 (LoRA only)</span><strong>${signed(g0 - s1, 5)} (${fmt(g0, 5)})</strong></div>
+          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--warn)"></span>Gates=0 (LoRA only)</span><strong>${g0 !== undefined ? signed(g0 - s1, 5)+' ('+fmt(g0, 5)+')' : '— (fast T=2 val)'}</strong></div>
           <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c1)"></span>T=2 Loop</span><strong>${signed(t2 - s1, 5)} (${fmt(t2, 5)})</strong></div>
-          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c3)"></span>T=3 Loop</span><strong>${signed(t3 - s1, 5)} (${fmt(t3, 5)})</strong></div>
+          ${hasT3 ? `<div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c3)"></span>T=3 Loop</span><strong>${t3 !== undefined ? signed(t3 - s1, 5)+' ('+fmt(t3, 5)+')' : '—'}</strong></div>` : ''}
           ${hasT4 ? `<div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c4)"></span>T=4 Loop</span><strong>${t4 !== undefined ? signed(t4 - s1, 5)+' ('+fmt(t4, 5)+')' : '—'}</strong></div>` : ''}
           <div class="tip-note">More negative = lower test error than Stock. Lines below amber Gates=0 mean looping beats LoRA-only!</div>
         `;
       });
 
       const valSeries = [
-        { label: `T=2 Δ (${activeTag})`, color: 'var(--c1)', ys: [0, ...activePts.map(p => -p.loop_gain_by_T['2'])], dots: true, w: 2.4 },
-        { label: `T=2 State Δ`, color: 'var(--c2)', ys: [0, ...activePts.map(p => { const v = (p.loop_state_gain_by_T || {})['2']; return v !== undefined && v !== null ? -v : null; })], dots: true, w: 2.2, dash: true }
+        { label: `T=2 Δ (${activeTag})`, color: 'var(--c1)', ys: pad0(activePts.map(p => (p.loop_gain_by_T && p.loop_gain_by_T['2'] !== undefined) ? -p.loop_gain_by_T['2'] : null)), dots: true, w: 2.4 },
+        { label: `T=2 State Δ`, color: 'var(--c2)', ys: pad0(activePts.map(p => { const v = (p.loop_state_gain_by_T || {})['2']; return v !== undefined && v !== null ? -v : null; })), dots: true, w: 2.2, dash: true }
       ];
       if (hasT3) {
-        valSeries.splice(1, 0, { label: `T=3 Δ (${activeTag})`, color: 'var(--c3)', ys: [0, ...activePts.map(p => p.loop_gain_by_T['3'] !== undefined ? -p.loop_gain_by_T['3'] : null)], dots: true, w: 2.4 });
+        valSeries.splice(1, 0, { label: `T=3 Δ (${activeTag})`, color: 'var(--c3)', ys: pad0(activePts.map(p => (p.loop_gain_by_T && p.loop_gain_by_T['3'] !== undefined) ? -p.loop_gain_by_T['3'] : null)), dots: true, w: 2.4 });
       }
       if (hasT4) {
-        valSeries.splice(2, 0, { label: `T=4 Δ (${activeTag})`, color: 'var(--c4)', ys: [0, ...activePts.map(p => p.loop_gain_by_T['4'] !== undefined ? -p.loop_gain_by_T['4'] : null)], dots: true, w: 2.2 });
+        valSeries.splice(2, 0, { label: `T=4 Δ (${activeTag})`, color: 'var(--c4)', ys: pad0(activePts.map(p => (p.loop_gain_by_T && p.loop_gain_by_T['4'] !== undefined) ? -p.loop_gain_by_T['4'] : null)), dots: true, w: 2.2 });
       }
 
       drawSeries('svg-val', vxs, valSeries, null, null, vGridSteps, (idx, st) => {
-        if (idx === 0) {
+        if (!hasInitZero && idx === 0) {
           return `<div class="tip-title"><span>Step 0 (Baseline)</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeTag}</span></div>
             <div class="tip-note">Gates start at 0.0, so Δ vs Gates=0 starts at exactly 0.00000.</div>`;
         }
-        const p = activePts[idx - 1];
+        const p = activePts[hasInitZero ? idx : idx - 1];
         const lg = p.loop_gain_by_T || {};
         const sg = p.loop_state_gain_by_T || {};
         const d2 = lg['2'] !== undefined ? -lg['2'] : null;
@@ -706,11 +709,11 @@ async function refresh() {
         const d4 = lg['4'] !== undefined ? -lg['4'] : null;
         const ds2 = sg['2'] !== undefined ? -sg['2'] : null;
         return `
-          <div class="tip-title"><span>Step ${st} (${p.t_val_s ? p.t_val_s.toFixed(0)+'s' : '—'})</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeName}</span></div>
-          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c1)"></span>T=2 vs Gates=0</span><strong class="${d2<0?'ok':'neg'}">${signed(d2, 5)}</strong></div>
-          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c2)"></span>T=2 State Δ</span><strong class="${ds2<0?'ok':'neg'}">${signed(ds2, 5)}</strong></div>
-          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c3)"></span>T=3 vs Gates=0</span><strong class="${d3<0?'ok':'neg'}">${signed(d3, 5)}</strong></div>
-          ${hasT4 ? `<div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c4)"></span>T=4 vs Gates=0</span><strong class="${d4<0?'ok':'neg'}">${signed(d4, 5)}</strong></div>` : ''}
+          <div class="tip-title"><span>Step ${st}${st === 0 ? ' (SFT Init)' : ''} (${p.t_val_s ? p.t_val_s.toFixed(0)+'s' : 'init'})</span><span class="pill ${use48 ? 'pill-48' : 'pill-12'}">${activeName}</span></div>
+          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c1)"></span>T=2 vs Gates=0</span><strong class="${d2!==null?(d2<0?'ok':'neg'):''}">${signed(d2, 5)}</strong></div>
+          <div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c2)"></span>T=2 State Δ</span><strong class="${ds2!==null?(ds2<0?'ok':'neg'):''}">${signed(ds2, 5)}</strong></div>
+          ${hasT3 ? `<div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c3)"></span>T=3 vs Gates=0</span><strong class="${d3!==null?(d3<0?'ok':'neg'):''}">${signed(d3, 5)}</strong></div>` : ''}
+          ${hasT4 ? `<div class="tip-row"><span class="tip-label"><span class="tip-dot" style="background:var(--c4)"></span>T=4 vs Gates=0</span><strong class="${d4!==null?(d4<0?'ok':'neg'):''}">${signed(d4, 5)}</strong></div>` : ''}
           <div class="tip-note">Negative (below 0) = lower error than Gates=0 (LoRA-only), matching the left chart!</div>
         `;
       });
@@ -732,11 +735,11 @@ async function refresh() {
             <td class="ok"><strong>${lp12 ? signed(Math.min(lp12.nll_by_T['2'], lp12.nll_by_T['3'] ?? 99, hasT4 ? (lp12.nll_by_T['4'] ?? 99) : 99) - lp12.nll_by_T['1'], 5) : '—'}</strong></td>
             <td class="ok"><strong>${lp48 ? signed(Math.min(lp48.nll_by_T['2'], lp48.nll_by_T['3'] ?? 99, hasT4 ? (lp48.nll_by_T['4'] ?? 99) : 99) - lp48.nll_by_T['1'], 5) : '—'}</strong></td>
           </tr>
-          <tr><td>T=2 Gain (vs Gates=0)</td><td>${lp12 ? fmtCell(lp12.loop_gain_by_T['2']) : '—'}</td><td>${lp48 ? fmtCell(lp48.loop_gain_by_T['2']) : '—'}</td></tr>
-          <tr><td>T=2 State Gain</td><td>${lp12 ? fmtCell((lp12.loop_state_gain_by_T||{})['2']) : '—'}</td><td>${lp48 ? fmtCell((lp48.loop_state_gain_by_T||{})['2']) : '—'}</td></tr>
+          <tr><td>T=2 Gain (vs Gates=0)</td><td>${lp12 && lp12.loop_gain_by_T ? fmtCell(lp12.loop_gain_by_T['2']) : '—'}</td><td>${lp48 && lp48.loop_gain_by_T ? fmtCell(lp48.loop_gain_by_T['2']) : (lpAbl && lpAbl.loop_gain_by_T ? fmtCell(lpAbl.loop_gain_by_T['2']) : '—')}</td></tr>
+          <tr><td>T=2 State Gain</td><td>${lp12 ? fmtCell((lp12.loop_state_gain_by_T||{})['2']) : '—'}</td><td>${lp48 && lp48.loop_state_gain_by_T ? fmtCell((lp48.loop_state_gain_by_T||{})['2']) : (lpAbl ? fmtCell((lpAbl.loop_state_gain_by_T||{})['2']) : '—')}</td></tr>
           <tr><td>${hasT4 ? 'T=3 / T=4 Gain' : 'T=3 Gain (vs Gates=0)'}</td>
-            <td>${lp12 ? (hasT4 ? fmtCell(lp12.loop_gain_by_T['3']) + ' / ' + fmtCell(lp12.loop_gain_by_T['4']) : fmtCell(lp12.loop_gain_by_T['3'])) : '—'}</td>
-            <td>${lp48 ? (hasT4 ? fmtCell(lp48.loop_gain_by_T['3']) + ' / ' + fmtCell(lp48.loop_gain_by_T['4']) : fmtCell(lp48.loop_gain_by_T['3'])) : '—'}</td>
+            <td>${lp12 && lp12.loop_gain_by_T ? (hasT4 ? fmtCell(lp12.loop_gain_by_T['3']) + ' / ' + fmtCell(lp12.loop_gain_by_T['4']) : fmtCell(lp12.loop_gain_by_T['3'])) : '—'}</td>
+            <td>${lp48 && lp48.loop_gain_by_T ? (hasT4 ? fmtCell(lp48.loop_gain_by_T['3']) + ' / ' + fmtCell(lp48.loop_gain_by_T['4']) : fmtCell(lp48.loop_gain_by_T['3'])) : '—'}</td>
           </tr>
           <tr><td>Val Duration</td><td>${lp12 && lp12.t_val_s ? lp12.t_val_s.toFixed(1)+'s' : '—'}</td><td>${lp48 && lp48.t_val_s ? lp48.t_val_s.toFixed(1)+'s' : '—'}</td></tr>
         </tbody>
@@ -952,11 +955,32 @@ def read_status(requested_run: str | None = None) -> dict:
                     "peak": r["peak_gb"],
                 })
             elif ev in ("val", "probe_val"):
+                if "nll_t1_control" in r and "nll_by_T_gates0" not in r:
+                    r["nll_by_T_gates0"] = {"2": r["nll_t1_control"]}
+                if "state_gain_t2" in r and "loop_state_gain_by_T" not in r:
+                    r["loop_state_gain_by_T"] = {"2": r["state_gain_t2"]}
                 vals.append(r)
-        if meta["is_dpo"] and steps:
-            if meta["total_steps"] == 600:
+        if meta["is_dpo"]:
+            if steps and meta["total_steps"] == 600:
                 meta["total_steps"] = max(14, steps[-1]["s"])
             meta["max_passes"] = 2
+            # Prepend init_ckpt's 48-row Golden-Val as Step 0 so DPO renders a connected Step 0 -> 18 -> 36 curve
+            if not any(v.get("step") == 0 for v in vals) and run_json.is_file():
+                try:
+                    ic = Path((json.loads(run_json.read_text()).get("args") or {}).get("init_ckpt") or "")
+                    parent_log = ic.parent.parent / "log.jsonl"
+                    if parent_log.is_file():
+                        sft_vals = [
+                            json.loads(ln) for ln in parent_log.read_text().splitlines()
+                            if ln.strip() and '"event": "val"' in ln
+                        ]
+                        match_v = next((v for v in reversed(sft_vals) if f"step-{int(v.get('step', -1)):06d}" == ic.name), None)
+                        if match_v:
+                            v0 = dict(match_v)
+                            v0["step"] = 0
+                            vals.insert(0, v0)
+                except Exception:
+                    pass
     return {
         "now": time.strftime("%H:%M:%S"),
         "run_name": run_name,
