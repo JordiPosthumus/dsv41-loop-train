@@ -19,7 +19,7 @@ Clean-room data generation, Wilks order-statistic filtering, untied `T=2` recurr
 | **`LiveCodeBench v6` `lcb53 @ 64k`** *(`strict` / `regraded`)* | `42/53 (79.2%)` *(8 caps)* | `45/53` / `47/53` *(2 caps)* | `45/53` / `47/53` *(3 caps)* | **`47/53 (88.7%)` / `47/53` *(1 cap)*** | **`+9.5 pp` strict over Stock (`+2` strict over `AC-6`), `14/14` LeetCode, `8/8` Medium, caps `8 → 1`** |
 | **`DSH + Hermes` 16-Task Multi-Turn** *(`temp=0, e=75`)* | `16/16 (100%)` | `16/16 (100%)` | `16/16 (100%)` | **`16/16 (100%, 0 err)`** | **New record `-39.4%` mean tok** (`1,202.2t` vs `1,983.6t`, `5.94` turns, `0` tool errors) |
 | **`Agentic19` Native `<\|DSML\|>`** *(`temp=0, e=75`, `final` / `public`)* | `16/19` / `18/19` | **`18/19` / `19/19`** | `15/19` / `17/19` | **`16/19 (84.2%)` / `18/19 (94.7%)`** | **`99.48%` tool validity (`190/191`), `-32.6%` med tok** (`6,879t` vs `10,208t`) |
-| **`GPQA Diamond`** *(`temp=1, top_p=1, max=64k, e=75`)* | `92.17%` *(4-ep)* | — | `91.79% ± 1.74%` *(4-ep, `-18.1%` tok)* | *Running solo (`AC-7` 1-ep: `88.89%`)* | Updating final 1-epoch `AC-7.1` score upon completion |
+| **`GPQA Diamond`** *(`temp=1, top_p=1, max=64k, e=75`)* | `92.17%` *(4-ep, 7,045t)* | — | `91.79% ± 1.74%` *(4-ep, 2,012.5t med)* | **`182/198 (91.92% ± 1.94%)` *(1-ep, 1,753.5t med, 1 cap)*** | **`83/86 (96.5%)` Physics, `-16.3%` mean tok vs Stock, `-12.9%` med & `-24.2%` `p90` tok vs `AC-6`** |
 | **M3 Ultra `Golden-Val48` NLL (`T=2` / `Anchor-Only`)** | `0.311941` | `0.304421` | `0.303561` | **`0.303761` / `0.303392`** | **`AC-7` SFT: `0.303520` / `0.303301` + folded FP8 `mtp.0` cosine `0.9854 → 0.9898`** |
 
 ---
