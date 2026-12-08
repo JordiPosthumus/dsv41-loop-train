@@ -2,8 +2,8 @@
 
 Clean-room data generation, Wilks order-statistic filtering, untied `T=2` recurrent Loop SFT, `<think>`-masked Stage-2 conciseness DPO, and deterministic evaluation harnesses for **`DeepSeek-V4.1-Flash-1017`** (`sushi-dsv41-loop-v1`, MIT).
 
-- **Published MIT Adapter Weights & `candidate-78` Fast Overlay:** [`JordiHugging/spark-ds41f-loop-adapter`](https://huggingface.co/JordiHugging/spark-ds41f-loop-adapter) (`checkpoints/adapter-candidate-6`, `overlays/candidate-78-fast/`, `checkpoints/v3-untied-t2-dpo-final`, and `checkpoints/v3-concise-agentic-final`)
-- **Runtime Compatibility:** [`christopherowen/spark-ds41f` PR #1357](https://github.com/christopherowen/spark-ds41f/pull/1357) *(presently paired with the `candidate-78` branch; see [`overlays/candidate-78-fast/`](./overlays/candidate-78-fast/) for zero-rebuild drop-in fast bind mounts)* and [`beamivalice/sushi`](https://github.com/beamivalice/sushi) (`--loop`)
+- **Published MIT Adapter Weights & `candidate-78` Fast Overlay:** [`JordiHugging/spark-ds41f-loop-adapter`](https://huggingface.co/JordiHugging/spark-ds41f-loop-adapter) (**`checkpoints/adapter-candidate-7.1`**, `checkpoints/adapter-candidate-7`, `checkpoints/adapter-candidate-6`, `overlays/candidate-78-fast/`, `checkpoints/v3-untied-t2-dpo-final`, and `checkpoints/v3-concise-agentic-final`)
+- **Runtime Compatibility:** [`christopherowen/spark-ds41f` PR #1357](https://github.com/christopherowen/spark-ds41f/pull/1357) *(presently paired with the `candidate-78` branch; see [`overlays/candidate-78-fast/`](./overlays/candidate-78-fast/) for zero-rebuild drop-in fast bind mounts and opt-in `VLLM_DS41_LOOP_ANCHOR_1PASS=1` single-pass Anchor-Only execution)* and [`beamivalice/sushi`](https://github.com/beamivalice/sushi) (`--loop`)
 - **Benchmark Receipts:** [`JordiPosthumus/spark-ds41f-loop-data`](https://github.com/JordiPosthumus/spark-ds41f-loop-data) *(reports model-level `Pass@1`, M3 Ultra `Golden-Val48` NLL, and `reasoning + content` token-length deltas only — no Spark wall-clock or throughput benchmarks)*
 
 ![Capability, Conciseness & Untied T=2 Loop Gain](./docs/06_untied_t2_final_scorecard.png)
@@ -12,14 +12,15 @@ Clean-room data generation, Wilks order-statistic filtering, untied `T=2` recurr
 
 ## 1. Flagship Scorecard (`T=2, ω=0.0` vs Stock `T=1`; Token Counts = `reasoning + content`)
 
-| Suite & Conditions | Stock `T=1` | `v3-concise-agentic-final` | `v3-untied-t2-dpo-final` (`AC-5`) | **`adapter-candidate-6` (`AC-6`)** | Token-Length & Alignment Highlights |
+| Suite & Conditions | Stock `T=1` | `AC-5` (`r=32`) | `AC-6` (`r=32`, `29.96M`) | **`adapter-candidate-7.1` (`AC-7.1`, `r=64`, `61.87M`)** | Token-Length & Alignment Highlights (`AC-7.1`) |
 |---|---:|---:|---:|---:|---|
-| **`GPQA Diamond` (`198×4=792`)** *(`temp=1, top_p=1, max=64k, e=75`)* | `92.17%` | — | — | **`91.79% ± 1.74%`** (`174/198` `4/4`, `90.91%` `≥3/4`) | **`-18.1%` mean tok** (`5,768.6t` vs `7,045t`; `2,012.5t` med, `3/792` caps) |
-| **`DSH + Hermes` 16-Task Multi-Turn** *(`temp=0, e=75`)* | `16/16 (100%)` | `16/16 (100%)` | `16/16 (100%)` | **`16/16 (100%)`** | **`-33.5%` mean tok on `AC-6`** (`1,319.9t` vs `1,983.6t`, `0` batch violations) |
-| **`GroundedFaith-64` (`Direct` / `Think`)** *(`temp=0, e=None/75`)* | `58/64` / `63/64` | `58/64` / **`63/64`** | **`59/64`** / `62/64` | **`59/64`** / `62/64` | **`-29.5%` `AC-5` / `-12.6%` `AC-6`** `Hard-24` Think tok (`+1.6 pp` Direct over Stock) |
-| **`LiveCodeBench v6` `lcb53 @ 64k`** *(`temp=0, max=64k, e=75`, regraded / strict)* | `42/53 (79.2%)` *(8 caps)* | **`49/53 (92.5%)` / `48/53`** *(1 cap)* | `47/53 (88.7%)` / `45/53` *(2 caps)* | **`47/53 (88.7%)` / `45/53`** *(3 caps)* | **`+9.5 pp` (`AC-5/6`) to `+13.3 pp` (`v3-concise`)** over Stock `T=1` |
-| **`Agentic19` Native `<\|DSML\|>`** *(`temp=0, e=75`, `final` / `public`)* | `16/19 (84.2%)` / `17/19` | `15/19` / `17/19` | **`18/19 (94.7%)` / `19/19 (100%)`** | `15/19` / `17/19` (`98.99%` tool valid) | **`-31.4%` med tok on `AC-5`** (`6,998t` vs `10,208t`) |
-| **M3 Ultra `Golden-Val48` `T=2` NLL** | `0.311941` | `0.3061` | `0.304421` (`5.23×` loop gain) | **`0.303561`** (`v5-sft156 = 0.303485`) | **`-0.008380` nats vs Stock `T=1`** + folded FP8 `mtp.0.main_proj` cosine `0.9861 → 0.9901` |
+| **`GroundedFaith-Hard24` (`Think` / `Direct`)** *(`temp=0, e=75/None`)* | `23/24` / `21/24` | `23/24` / `21/24` | `23/24` / `21/24` | **`24/24 (100.0%)` / `21/24 (87.5%)`** | **First `100.0%` (`0` hallucinations) on `Hard-24` Think (`63/64` Think / `59/64` Direct across `GF-64`)** |
+| **`LiveCodeBench v6` `hard20_disjoint @ 64k`** *(`temp=0, max=64k, e=75`)* | `14/20 (70.0%)` | `15/20 (75.0%)` | `17/20 (85.0%)` | **`18/20 (90.0%)` *(0 caps)*** | **`+20.0 pp` over Stock, `5/5` LeetCode Hard, `15,038.7` mean tok** |
+| **`LiveCodeBench v6` `lcb53 @ 64k`** *(`strict` / `regraded`)* | `42/53 (79.2%)` *(8 caps)* | `45/53` / `47/53` *(2 caps)* | `45/53` / `47/53` *(3 caps)* | **`47/53 (88.7%)` / `47/53` *(1 cap)*** | **`+9.5 pp` strict over Stock (`+2` strict over `AC-6`), `14/14` LeetCode, `8/8` Medium, caps `8 → 1`** |
+| **`DSH + Hermes` 16-Task Multi-Turn** *(`temp=0, e=75`)* | `16/16 (100%)` | `16/16 (100%)` | `16/16 (100%)` | **`16/16 (100%, 0 err)`** | **New record `-39.4%` mean tok** (`1,202.2t` vs `1,983.6t`, `5.94` turns, `0` tool errors) |
+| **`Agentic19` Native `<\|DSML\|>`** *(`temp=0, e=75`, `final` / `public`)* | `16/19` / `18/19` | **`18/19` / `19/19`** | `15/19` / `17/19` | **`16/19 (84.2%)` / `18/19 (94.7%)`** | **`99.48%` tool validity (`190/191`), `-32.6%` med tok** (`6,879t` vs `10,208t`) |
+| **`GPQA Diamond`** *(`temp=1, top_p=1, max=64k, e=75`)* | `92.17%` *(4-ep)* | — | `91.79% ± 1.74%` *(4-ep, `-18.1%` tok)* | *Running solo (`AC-7` 1-ep: `88.89%`)* | Updating final 1-epoch `AC-7.1` score upon completion |
+| **M3 Ultra `Golden-Val48` NLL (`T=2` / `Anchor-Only`)** | `0.311941` | `0.304421` | `0.303561` | **`0.303761` / `0.303392`** | **`AC-7` SFT: `0.303520` / `0.303301` + folded FP8 `mtp.0` cosine `0.9854 → 0.9898`** |
 
 ---
 

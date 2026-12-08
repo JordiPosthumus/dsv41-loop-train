@@ -804,7 +804,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 )
             for lid in range(lbundle.core_start, lbundle.core_end):
                 layer = self.layers[lid]
-                layer.attn.register_loop_swa_caches(vllm_config, lcfg.depth)
+                layer.attn.register_loop_swa_caches(
+                    vllm_config, 1 if lcfg.anchor_1pass else lcfg.depth
+                )
                 layer._loop_adapted = True
                 layer.attn._loop_adapted = True
                 raw_l = lbundle.core_lora.get(lid)
@@ -1755,8 +1757,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     torch.Tensor,
                 ] | None = None
                 try:
-                    for p in range(lcfg.depth):
-                        loop_pass_idx = p
+                    pass_indices = (
+                        (lcfg.depth - 1,) if lcfg.anchor_1pass else range(lcfg.depth)
+                    )
+                    for p in pass_indices:
+                        loop_pass_idx = 0 if lcfg.anchor_1pass else p
                         if getattr(core_last_layer, "_loop_l2pf_ready", False):
                             hook_p = (
                                 core_last_layer._l2pf_loop_hook
@@ -1768,7 +1773,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 "_l2_prefetch_pre_reduce_hook",
                                 hook_p,
                             )
-                        if p > 0 and saved_topk is not None:
+                        if p > 0 and not lcfg.anchor_1pass and saved_topk is not None:
                             self.topk_indices_buffer[: positions.shape[0]].copy_(saved_topk)
                         if p == 0:
                             pass_in = anchor_h
@@ -1777,13 +1782,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             if ew.is_zero:
                                 pass_in = anchor_h
                             else:
-                                assert s_curr is not None
+                                s_arg = anchor_h if lcfg.anchor_1pass else s_curr
+                                assert s_arg is not None
                                 pass_in = loop_mod.entry_apply_with_weights(
-                                    anchor_h, s_curr, ew
+                                    anchor_h, s_arg, ew
                                 )
                         lora_on = (p >= 1) or lbundle.control
                         for lid in range(core_start, core_end):
-                            loop_mod.set_layer_swa_pass(self.layers[lid], p)
+                            loop_mod.set_layer_swa_pass(
+                                self.layers[lid], 0 if lcfg.anchor_1pass else p
+                            )
                             loop_mod.set_layer_lora_active(self.layers[lid], lora_on)
 
                         p_x, p_res, p_post, p_rmix, p_pre, _ = _run_layer_block(

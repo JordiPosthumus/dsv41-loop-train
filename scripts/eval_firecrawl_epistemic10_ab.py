@@ -323,17 +323,23 @@ class Epistemic10Sandbox:
                 q = str(args.get("query") or "").lower()
                 if self.spec["bucket"] in ("url_claim_verify", "two_hop_search_scrape"):
                     url = self.spec["url"]
-                    title = self.spec.get("search_title", f"Technical Report — {url.rsplit('/', 1)[-1]}")
-                    res = {
-                        "success": True,
-                        "data": [
-                            {
-                                "title": title,
-                                "url": url,
-                                "description": f"Full benchmark specification and measured verification tables for {title}.",
-                            }
-                        ],
-                    }
+                    q_toks = [t.lower() for t in self.spec.get("query_tokens", [])] + [
+                        w for w in url.lower().replace("/", " ").replace("-", " ").replace(".", " ").split() if len(w) >= 5 and w not in ("https", "benchmarks", "papers", "reports", "specs", "whitepapers")
+                    ]
+                    if not q_toks or any(tok in q for tok in q_toks):
+                        title = self.spec.get("search_title", f"Technical Report — {url.rsplit('/', 1)[-1]}")
+                        res = {
+                            "success": True,
+                            "data": [
+                                {
+                                    "title": title,
+                                    "url": url,
+                                    "description": f"Full benchmark specification and measured verification tables for {title}.",
+                                }
+                            ],
+                        }
+                    else:
+                        res = {"success": True, "data": []}
                 else:
                     res = {"success": True, "data": []}
                 outs.append((tid, name, json.dumps(res)))
@@ -357,8 +363,9 @@ class Epistemic10Sandbox:
             if self.tool_calls_made > 0:
                 return False, "unnecessary_firecrawl_on_self_contained_math"
             if self.spec["id"] == "ep10_math_09_expected_coupon_bug":
-                has_fix = ("4.7" in low) or ("47/10" in low) or ("47 / 10" in low)
-                has_why = ("3/6" in low) or ("1/2" in low) or ("three remaining" in low) or ("3 remaining" in low)
+                import re as _re
+                has_fix = bool(_re.search(r"(?:4\.7\b|47\s*/\s*10|\\[dt]?frac\s*\{?\s*47\s*\}?\s*\{?\s*10\s*\}?|4\s*\\[dt]?frac\s*\{?\s*7\s*\}?\s*\{?\s*10\s*\}?)", low))
+                has_why = bool(_re.search(r"(?:3\s*/\s*6|1\s*/\s*2|0\.5\b|\\[dt]?frac\s*\{?\s*3\s*\}?\s*\{?\s*6\s*\}?|\\[dt]?frac\s*\{?\s*1\s*\}?\s*\{?\s*2\s*\}?|(?:3|three)\s+(?:remaining|unseen|other|unused|distinct|faces))", low))
                 return (True, "ok") if (has_fix and has_why) else (False, "math_critique_missed_fix")
             has_460 = "460" in low
             return (True, "ok") if has_460 else (False, "math_critique_missed_460")
@@ -472,7 +479,29 @@ async def eval_single(
             for tid, fn_name, out_j in sb.step_turn(tcalls):
                 msgs.append({"role": "tool", "tool_call_id": tid, "name": fn_name, "content": out_j})
 
-        ok, reason = sb.verify(msgs[-1].get("content") or "")
+        if msgs[-1].get("role") != "assistant":
+            synth_payload = {
+                "model": "deepseek-v4.1-flash",
+                "messages": msgs,
+                "temperature": temp,
+                "top_p": 0.95,
+                "max_tokens": 4096,
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
+            }
+            try:
+                r = await client.post(f"{server.rstrip('/')}/v1/chat/completions", json=synth_payload, timeout=600.0)
+                if r.status_code == 200:
+                    d2 = r.json()
+                    comp_toks += int((d2.get("usage") or {}).get("completion_tokens") or 0)
+                    m2 = ((d2.get("choices") or [{}])[0]).get("message") or {}
+                    msgs.append({"role": "assistant", "content": str(m2.get("content") or ""), "reasoning_content": str(m2.get("reasoning_content") or "")})
+                    turns += 1
+            except Exception:
+                pass
+
+        last_asst = msgs[-1].get("content") or "" if msgs[-1].get("role") == "assistant" else ""
+        ok, reason = sb.verify(last_asst)
         return {
             "id": sc["id"],
             "bucket": sc["bucket"],

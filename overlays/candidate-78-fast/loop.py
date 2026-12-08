@@ -7,7 +7,7 @@ Upgrades over baseline `overlay/loop.py` (100% Zero-Fork PR #1357 & candidate-78
      + stacked `wq_a + wkv` (`wqakv`) + in-place `addmm_` (`507 -> ~115` extra CUDA-graph
      nodes, `0` `[M, K]` FP32 dequant buffers, `0` `[M, N]` output copies, `-50%` LoRA HBM).
   2. Zero-overhead load-time Block-32 FP8 (`F8_E4M3 + UE8M0`) `DSpark` `mtp.0.main_proj`
-     override loader (`load_optional_mtp_folded_overrides`, zero runtime overhead).
+     override loader (`load_optional_mtp_folded_overrides`, `0.000 ms` runtime latency).
   3. `>256K`-context `BF16` outlier `FP32`-squaring overflow guard (`_safe_norm_and_rms`) in
      `entry_apply` & `loop_cd`: `0`-ULP bitwise identical on all normal/Sink tokens (`amax <= 1e16`),
      while rescaling by `amax` on extreme finite `BF16` outliers (`1e20..3.3895e38`) so `_rms`
@@ -61,6 +61,7 @@ class LoopRuntimeConfig:
     cd_ref: str
     anchor_only: bool
     reuse_topk: bool = False
+    anchor_1pass: bool = False
 
     @classmethod
     def from_env(cls) -> LoopRuntimeConfig | None:
@@ -86,11 +87,17 @@ class LoopRuntimeConfig:
             raise ValueError(
                 f"VLLM_DS41_LOOP_CD_REF must be 'prev' or 'first', got {cd_ref!r}"
             )
+        want_anchor_1pass = _env_bool(
+            "VLLM_DS41_LOOP_ANCHOR_1PASS", "DSV41_LOOP_ANCHOR_1PASS"
+        )
         anchor_only = _env_bool(
             "VLLM_DS41_LOOP_ANCHOR_ONLY", "DSV41_LOOP_ANCHOR_ONLY"
-        )
+        ) or bool(want_anchor_1pass and cd_omega == 0.0 and depth >= 2)
         reuse_topk = _env_bool(
             "VLLM_DS41_LOOP_REUSE_TOPK", "DSV41_LOOP_REUSE_TOPK"
+        )
+        anchor_1pass = bool(
+            anchor_only and cd_omega == 0.0 and depth >= 2 and want_anchor_1pass
         )
         return cls(
             loop_dir=loop_dir,
@@ -100,6 +107,7 @@ class LoopRuntimeConfig:
             cd_ref=cd_ref,
             anchor_only=anchor_only,
             reuse_topk=reuse_topk,
+            anchor_1pass=anchor_1pass,
         )
 
 
@@ -1204,6 +1212,7 @@ def loop_tp_signature(
         round(cfg.cd_omega, 6),
         cfg.cd_ref,
         cfg.anchor_only,
+        cfg.anchor_1pass,
         cfg.reuse_topk,
         bundle.core_start,
         bundle.core_end,

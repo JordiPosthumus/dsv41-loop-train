@@ -1,0 +1,80 @@
+{
+  "extends": {
+    "config": "releases/spark-ds41f-1126/cluster.json",
+    "shape": "tp3-triangle"
+  },
+  "set": {
+    "container": {
+      "image": "spark-ds41f:candidate-78",
+      "mounts": [
+        [
+          "{checkout}/cache",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/loop.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/loop.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/model.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/model.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/attention.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/attention.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/moe.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/moe.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/wo.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/tilelang/wo.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/vl_model.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/vl_model.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/dspark.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/dspark.py",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/loop-overlay-fast/adaptive_verification.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/spec_decode/adaptive_verification.py",
+          "ro"
+        ]
+      ]
+    },
+    "upstreams_config": "experiments/2026-10-26-spark-ds41f-candidate/candidate-78/upstreams.lock.json",
+    "environment": {
+      "VLLM_DS41_CED_REPLAY_WINDOW": "2560",
+      "VLLM_DS41_LOOP_DIR": "/cache/loop-overlay/adapter-candidate-7.1",
+      "VLLM_DS41_LOOP_DEPTH": "2",
+      "VLLM_DS41_LOOP_ZERO": "0",
+      "VLLM_DS41_LOOP_CD_OMEGA": "0.0",
+      "VLLM_DS41_LOOP_CD_REF": "prev",
+      "VLLM_DS41_LOOP_REUSE_TOPK": "0",
+      "VLLM_DS41_LOOP_ANCHOR_ONLY": "0",
+      "VLLM_DS41_LOOP_ANCHOR_1PASS": "0"
+    }
+  },
+  "serve_options": {
+    "--limit-mm-per-prompt": "{}",
+    "--max-num-seqs": "16",
+    "--max-num-batched-tokens": "6144",
+    "--kv-cache-memory-bytes": "2415919104"
+  },
+  "unset": [
+    "glp"
+  ],
+  "notes": "spark-ds41f:candidate-78 + adapter-candidate-7.1 fast 5-target overlay (T=2, omega=0.0; set ANCHOR_ONLY=1 & ANCHOR_1PASS=1 for 1-Pass Anchor-Only mode)"
+}
