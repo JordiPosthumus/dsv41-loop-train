@@ -170,15 +170,16 @@ def _dpo_margin_masks(pos_row: dict[str, Any], neg_row: dict[str, Any]) -> tuple
     pos_ids, pos_ls = pos_row["input_ids"], int(pos_row["loss_start"])
     neg_ids, neg_ls = neg_row["input_ids"], int(neg_row["loss_start"])
 
-    # Restrict DPO contrast to <think>...</think> on single-turn verified long_pass AND multi-turn same_outcome_* pairs
-    # so negative gradients NEVER unlearn verified code, valid <|DSML|> tool calls, or passing edits!
+    # Restrict DPO contrast to <think>...</think> on single-turn verified long_pass AND multi-turn same_outcome_bloated_cost
+    # pairs so brevity gradients never unlearn valid <|DSML|> tool calls, while keeping full tool-call contrast on
+    # same_outcome_process_errors / causal-batching protocol errors and verify_fail pairs!
     if neg_row.get("dpo_contrast") == "long_pass":
         p_te = pos_row.get("think_end")
         n_te = neg_row.get("think_end")
         if p_te is not None and n_te is not None and int(p_te) >= pos_ls and int(n_te) >= neg_ls:
             m_pos[int(p_te) - pos_ls + 1 :] = 0.0
             m_neg[int(n_te) - neg_ls + 1 :] = 0.0
-    elif str(neg_row.get("dpo_contrast") or "").startswith("same_outcome"):
+    elif str(neg_row.get("dpo_contrast") or "") == "same_outcome_bloated_cost":
         p_spans = pos_row.get("think_spans") or []
         n_spans = neg_row.get("think_spans") or []
         if p_spans and n_spans:
@@ -452,6 +453,8 @@ def build_tokenized_pairs(
                     dropped["missing_chosen_or_rejected"] += 1
                     continue
                 prompt = r["prompt"]
+                sys_raw = r.get("system")
+                sys_str = str(sys_raw) if isinstance(sys_raw, str) and sys_raw else None
                 if is_direct:
                     schema = "single_turn_direct"
                     pos_c = str(ch.get("content") if isinstance(ch, dict) else ch or "")
@@ -460,8 +463,8 @@ def build_tokenized_pairs(
                     if not pos_c.strip() or not neg_c.strip() or t_open in pos_c or t_open in neg_c or t_close in pos_c or t_close in neg_c:
                         dropped["invalid_direct_side"] += 1
                         continue
-                    p_ids, p_ls, p_info = enc.row(prompt, pos_c, reasoning=None, effort=None)
-                    n_ids, n_ls, n_info = enc.row(prompt, neg_c, reasoning=None, effort=None)
+                    p_ids, p_ls, p_info = enc.row(prompt, pos_c, reasoning=None, effort=None, system=sys_str)
+                    n_ids, n_ls, n_info = enc.row(prompt, neg_c, reasoning=None, effort=None, system=sys_str)
                 else:
                     schema = "single_turn_think"
                     eff = int(r.get("effort") or 75)
@@ -475,8 +478,8 @@ def build_tokenized_pairs(
                     p_rea = str(ch.get("reasoning_content") or ch.get("reasoning") or "")
                     n_ans = str(rj.get("content") or "")
                     n_rea = str(rj.get("reasoning_content") or rj.get("reasoning") or "")
-                    p_ids, p_ls, p_info = enc.row(prompt, p_ans, reasoning=p_rea, effort=eff)
-                    n_ids, n_ls, n_info = enc.row(prompt, n_ans, reasoning=n_rea, effort=eff)
+                    p_ids, p_ls, p_info = enc.row(prompt, p_ans, reasoning=p_rea, effort=eff, system=sys_str)
+                    n_ids, n_ls, n_info = enc.row(prompt, n_ans, reasoning=n_rea, effort=eff, system=sys_str)
 
                 pos, p_why = _finish_row({"input_ids": p_ids, "loss_start": p_ls, **p_info}, f"dpo_{pair_idx:05d}_pos")
                 if pos is None:
