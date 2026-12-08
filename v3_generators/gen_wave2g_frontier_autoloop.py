@@ -51,18 +51,28 @@ NEUTRAL_SYS = "You are a helpful assistant."
 
 
 class HumanFirstSlotPool:
-    """Ultra-polite slot pool: max `slots_per_ring` (default 2), AND yields completely (`allowed=0`) on any ring with `ext >= 1`."""
-    def __init__(self, ports: tuple[int, ...], slots_per_ring: int = 2) -> None:
+    """Full-idle / instant-yield slot pool: uses up to `slots_per_ring` (default 14/16, leaving >=2 landing slots)
+    when a ring has 0 StarGate requests, and preemptively aborts in-flight HTTP sockets within ~0.2-0.7s + re-queues
+    turns without wasting rollouts the instant any external StarGate request (`ext >= 1`) lands on that ring."""
+
+    def __init__(self, ports: tuple[int, ...], slots_per_ring: int = 14) -> None:
         self.ports = ports
-        self.slots_per_ring = slots_per_ring
+        self.slots_per_ring = min(14, max(1, int(slots_per_ring)))
         self.inflight = {p: 0 for p in ports}
         self.external_est = {p: 0 for p in ports}
-        self.sems = {p: asyncio.Semaphore(slots_per_ring) for p in ports}
+        self.preemptions = {p: 0 for p in ports}
+        self.sems = {p: asyncio.Semaphore(self.slots_per_ring) for p in ports}
+        self._active_tasks: dict[int, set[asyncio.Task[Any]]] = {p: set() for p in ports}
+        self._preempted_tasks: set[asyncio.Task[Any]] = set()
+        self._recent_end_ts: dict[int, list[float]] = {p: [] for p in ports}
+        self._ext_ticks: dict[int, int] = {p: 0 for p in ports}
+        self._preempted_until: dict[int, float] = {p: 0.0 for p in ports}
+        self._watchdog_task: asyncio.Task[None] | None = None
 
     def _probe_ring(self, port: int) -> tuple[bool, int]:
         import urllib.request
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2.5) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2.0) as resp:
                 txt = resp.read().decode("utf-8", errors="ignore")
             run_v, wait_v = 0.0, 0.0
             for ln in txt.splitlines():
@@ -74,40 +84,99 @@ class HumanFirstSlotPool:
         except Exception:
             return False, 99
 
+    def _ensure_watchdog(self) -> None:
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    async def _watchdog_loop(self) -> None:
+        while True:
+            await asyncio.sleep(0.35)
+            now = time.monotonic()
+            for p in self.ports:
+                self._recent_end_ts[p] = [ts for ts in self._recent_end_ts[p] if (now - ts) < 0.95]
+                ok, active = await asyncio.to_thread(self._probe_ring, p)
+                if not ok:
+                    continue
+                raw_ext = max(0, active - self.inflight[p])
+                self.external_est[p] = raw_ext
+                grace = len(self._recent_end_ts[p])
+                sure_ext = (active > self.slots_per_ring) or (active > self.inflight[p] + grace)
+                if sure_ext:
+                    self._ext_ticks[p] += 1
+                else:
+                    self._ext_ticks[p] = 0
+                # Instant single-tick trigger if active exceeds our hard semaphore cap, or 2 consecutive ticks (~0.7s) during partial ramp
+                if (active > self.slots_per_ring) or (self._ext_ticks[p] >= 2):
+                    self._preempted_until[p] = now + 2.5
+                    to_cancel = [t for t in self._active_tasks[p] if not t.done() and t not in self._preempted_tasks]
+                    if to_cancel:
+                        self.preemptions[p] += len(to_cancel)
+                        for t in to_cancel:
+                            self._preempted_tasks.add(t)
+                            t.cancel()
+                        print(
+                            f"[human-yield] StarGate request detected on :{p} (active={active}, ours={self.inflight[p]}) "
+                            f"-> instantly aborted {len(to_cancel)} in-flight turns & yielded ring!",
+                            flush=True,
+                        )
+
     async def post_chat(self, client: httpx.AsyncClient, payload: dict[str, Any], preferred_port: int) -> dict[str, Any] | None:
+        self._ensure_watchdog()
         order = [preferred_port] + [p for p in self.ports if p != preferred_port]
         while True:
+            now = time.monotonic()
             chosen = None
             for p in order:
+                if now < self._preempted_until[p]:
+                    continue
                 ok, active = await asyncio.to_thread(self._probe_ring, p)
                 ext = max(0, active - self.inflight[p])
                 self.external_est[p] = ext
-                # Strict Human-First rule: if ANY external StarGate request is on this ring, dispatch 0 new turns here!
                 allowed = 0 if ext >= 1 else self.slots_per_ring
                 if ok and self.inflight[p] < allowed:
                     chosen = p
                     break
             if chosen is None:
-                await asyncio.sleep(1.5 + random.uniform(0.0, 0.8))
+                await asyncio.sleep(1.0 + random.uniform(0.0, 0.5))
                 continue
 
             async with self.sems[chosen]:
+                if time.monotonic() < self._preempted_until[chosen]:
+                    await asyncio.sleep(1.0)
+                    continue
                 ok2, active2 = await asyncio.to_thread(self._probe_ring, chosen)
                 ext2 = max(0, active2 - self.inflight[chosen])
                 self.external_est[chosen] = ext2
                 if not ok2 or ext2 >= 1 or self.inflight[chosen] >= self.slots_per_ring:
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
                     continue
                 self.inflight[chosen] += 1
+                req_task: asyncio.Task[httpx.Response] = asyncio.create_task(
+                    client.post(f"http://127.0.0.1:{chosen}/v1/chat/completions", json=payload, timeout=600.0)
+                )
+                self._active_tasks[chosen].add(req_task)
+                was_preempted = False
                 try:
-                    r = await client.post(f"http://127.0.0.1:{chosen}/v1/chat/completions", json=payload, timeout=600.0)
+                    r = await req_task
                     if r.status_code != 200:
                         return None
                     return r.json()
+                except asyncio.CancelledError:
+                    caller = asyncio.current_task()
+                    if req_task in self._preempted_tasks and (caller is None or not caller.cancelled()):
+                        was_preempted = True
+                    else:
+                        raise
                 except Exception:
                     return None
                 finally:
+                    self._active_tasks[chosen].discard(req_task)
+                    self._preempted_tasks.discard(req_task)
                     self.inflight[chosen] -= 1
+                    self._recent_end_ts[chosen].append(time.monotonic())
+                if was_preempted:
+                    await asyncio.sleep(0.15)
+                    continue
 
 
 # ============================================================================
@@ -1312,7 +1381,7 @@ async def run_wave2g(ports: tuple[int, ...], slots_per_ring: int, lanes_per_ring
         if mirror_status.parent.is_dir():
             mirror_status.write_text(txt, encoding="utf-8")
 
-    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=24, max_keepalive_connections=12)) as client:
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=80, max_keepalive_connections=40)) as client:
 
         async def worker(lbl: str, pref_port: int) -> None:
             wave_sz = max(1, slots_per_ring // lanes_per_ring)
@@ -1490,6 +1559,8 @@ async def run_wave2g(ports: tuple[int, ...], slots_per_ring: int, lanes_per_ring
             for idx in range(lanes_per_ring):
                 workers.append(worker(f"{rt}_{chr(ord('a') + idx)}", p))
         await asyncio.gather(*workers)
+        if pool._watchdog_task and not pool._watchdog_task.done():
+            pool._watchdog_task.cancel()
         print(f"[wave2g] ALL DONE! winners={stats['completed_winners']} dpo_pairs={stats['dpo_pairs']} skipped={stats['skipped']}", flush=True)
 
 
@@ -1497,8 +1568,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--ports", default="18091,18092")
-    ap.add_argument("--slots-per-ring", type=int, default=2)
-    ap.add_argument("--lanes-per-ring", type=int, default=2)
+    ap.add_argument("--slots-per-ring", type=int, default=14)
+    ap.add_argument("--lanes-per-ring", type=int, default=4)
     ap.add_argument("--m-target", type=int, default=6)
     ap.add_argument("--max-rollouts", type=int, default=8)
     args = ap.parse_args()

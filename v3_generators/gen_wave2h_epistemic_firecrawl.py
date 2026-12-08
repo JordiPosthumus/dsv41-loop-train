@@ -1006,7 +1006,7 @@ async def run_wave2h(ports: tuple[int, ...], slots_per_ring: int, lanes_per_ring
         if mirror_status.parent.is_dir():
             mirror_status.write_text(txt, encoding="utf-8")
 
-    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=24, max_keepalive_connections=12)) as client:
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=80, max_keepalive_connections=40)) as client:
 
         async def worker(lbl: str, pref_port: int) -> None:
             wave_sz = max(2, slots_per_ring // lanes_per_ring)
@@ -1147,6 +1147,8 @@ async def run_wave2h(ports: tuple[int, ...], slots_per_ring: int, lanes_per_ring
             for idx in range(lanes_per_ring):
                 workers.append(worker(f"{rt}_{chr(ord('a') + idx)}", p))
         await asyncio.gather(*workers)
+        if pool._watchdog_task and not pool._watchdog_task.done():
+            pool._watchdog_task.cancel()
         print(f"[wave2h] ALL DONE! winners={stats['completed_winners']} dpo_pairs={stats['dpo_pairs']} skipped={stats['skipped']}", flush=True)
 
 
@@ -1154,8 +1156,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--ports", default="18091,18092")
-    ap.add_argument("--slots-per-ring", type=int, default=4)
-    ap.add_argument("--lanes-per-ring", type=int, default=2)
+    ap.add_argument("--slots-per-ring", type=int, default=14)
+    ap.add_argument("--lanes-per-ring", type=int, default=4)
     ap.add_argument("--m-target", type=int, default=8)
     ap.add_argument("--max-rollouts", type=int, default=14)
     args = ap.parse_args()

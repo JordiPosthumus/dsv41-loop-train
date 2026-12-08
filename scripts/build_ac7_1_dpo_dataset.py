@@ -101,7 +101,13 @@ def main() -> None:
     w2g_file = WORK / "v4_wave2g_frontier_traces" / "w2g_dpo_pairs.jsonl"
     w2g_dpo = _read_jsonl(w2g_file) if w2g_file.is_file() else []
     w2h_file = WORK / "v4_wave2h_firecrawl_traces" / "w2h_dpo_pairs.jsonl"
-    w2h_dpo = _read_jsonl(w2h_file) if w2h_file.is_file() else []
+    w2h_raw = _read_jsonl(w2h_file) if w2h_file.is_file() else []
+    # Gentle ~4% cap (max 14 pairs, stratified across H1 URL-read, H2 2-hop search->read, and H3 0-tool math guards)
+    # to preserve Stock DeepSeek's natural conversational personality while counterbalancing single-turn brevity bias.
+    w2h_h1 = [r for r in w2h_raw if "_h1_" in str(r.get("task_id") or "")][:5]
+    w2h_h2 = [r for r in w2h_raw if "_h2_" in str(r.get("task_id") or "")][:5]
+    w2h_h3 = [r for r in w2h_raw if "_h3_" in str(r.get("task_id") or "")][:5]
+    w2h_dpo = (w2h_h1 + w2h_h2 + w2h_h3)[:14]
 
     new_raw = (
         [("w2c", r) for r in w2c_dpo]
