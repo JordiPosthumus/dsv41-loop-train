@@ -572,26 +572,33 @@ async function refresh() {
     const probes12 = probes.filter(v => v.event === 'probe_val');
     const vals48 = probes.filter(v => v.event === 'val');
 
-    // Auto-select 48-row Full as soon as the first full val (Step 50) lands unless user pinned 12r
+    const probeEvery = Number(meta.probe_val_every ?? 0);
+    const valEvery = Number(meta.val_every || totalSteps || 50);
+    const probesEnabled = probeEvery > 0 || probes12.length > 0;
+    // Auto-select 48-row Full when quick probes are disabled (probe_val_every=0) or once the first full val lands
     if (!userPinnedMode) {
-      const autoMode = vals48.length >= 1 ? '48' : '12';
+      const autoMode = (vals48.length >= 1 || !probesEnabled) ? '48' : '12';
       if (testMode !== autoMode) setTestMode(autoMode, false);
     }
-    const use48 = (testMode === '48') && vals48.length >= 1;
+    const use48 = (testMode === '48') && (vals48.length >= 1 || !probesEnabled);
     const activePts = use48 ? vals48 : probes12;
     const activeTag = use48 ? '48r' : '12r';
     const activeName = use48 ? '48-row Full' : '12-row Probe';
 
     const b12El = document.getElementById('btn-12');
     const b48El = document.getElementById('btn-48');
-    if (b12El) b12El.textContent = `12-row Probes (every ${meta.probe_val_every || 25} · ${probes12.length} pt${probes12.length === 1 ? '' : 's'})`;
-    if (b48El) b48El.textContent = `48-row Full (every ${meta.val_every || 50} · ${vals48.length} pt${vals48.length === 1 ? '' : 's'})`;
+    if (b12El) b12El.textContent = probesEnabled
+      ? `12-row Probes (every ${probeEvery} · ${probes12.length} pt${probes12.length === 1 ? '' : 's'})`
+      : `12-row Probes (off · 0 pts)`;
+    if (b48El) b48El.textContent = `48-row Full (Step ${valEvery} · ${vals48.length} pt${vals48.length === 1 ? '' : 's'})`;
     const cDescEl = document.getElementById('cohort-desc');
     if (cDescEl) {
       const refStock = activePts.length ? fmt(activePts[0].nll_by_T['1'], 4) : '—';
       cDescEl.textContent = use48
-        ? `Authoritative 48-row holdout every ${meta.val_every || 50} steps (Stock ${refStock}) · steps: ${vals48.map(v => v.step).join(', ')}`
-        : `Fast 12-row pulse every ${meta.probe_val_every || 25} steps (Stock ${refStock}) · steps: ${probes12.map(v => v.step).join(', ') || 'none yet'}`;
+        ? `Authoritative 48-row Golden-Val48 holdout every ${valEvery} steps (Stock ${refStock}) · steps: ${vals48.map(v => v.step).join(', ') || `scheduled at Step ${valEvery}`}`
+        : (probesEnabled
+            ? `Fast 12-row pulse every ${probeEvery} steps (Stock ${refStock}) · steps: ${probes12.map(v => v.step).join(', ') || 'none yet'}`
+            : `12-row mid-run probes skipped for throughput (probe_val_every=0) · full 48-row Golden-Val48 runs at Step ${valEvery}`);
     }
 
     const hasT3 = (meta.max_passes || 3) >= 3 || probes.some(p => p.nll_by_T && p.nll_by_T['3'] !== undefined);
@@ -603,7 +610,9 @@ async function refresh() {
     const klTitleEl = document.getElementById('kl-title');
     if (klTitleEl) klTitleEl.innerHTML = hasStop ? 'KL Anchor &amp; <code>&lt;/think&gt;</code> Stop Guard' : 'KL Retention Anchor';
     const vhTitleEl = document.getElementById('val-hist-title');
-    if (vhTitleEl) vhTitleEl.innerHTML = `Validation History (<code>probe_val</code> every ${meta.probe_val_every || 25} steps · full 48-row <code>val</code> every ${meta.val_every || 50})`;
+    if (vhTitleEl) vhTitleEl.innerHTML = probesEnabled
+      ? `Validation History (<code>probe_val</code> every ${probeEvery} steps · full 48-row <code>val</code> every ${valEvery})`
+      : `Validation History (full 48-row <code>Golden-Val48</code> at Step ${valEvery} · mid-run probes off)`;
 
     const lp12 = probes12[probes12.length - 1];
     const lp48 = vals48[vals48.length - 1];
@@ -697,9 +706,14 @@ async function refresh() {
     });
 
     if (!activePts.length) {
+      const remSteps = Math.max(0, valEvery - curStep);
+      const etaMin = avgS > 0 ? Math.max(1, Math.round((remSteps * avgS) / 60)) : null;
+      const etaStr = etaMin ? ` (~${etaMin}m left)` : '';
       const msg = use48
-        ? `Waiting for first full 48-row validation checkpoint (Step ${meta.val_every || 50})...`
-        : `Waiting for first 12-row probe checkpoint (Step ${meta.probe_val_every || 25})...`;
+        ? `Full 48-row Golden-Val48 checkpoint runs at Step ${valEvery}${etaStr}...`
+        : (probesEnabled
+            ? `Waiting for first 12-row probe checkpoint (Step ${probeEvery})...`
+            : `12-row probes off (probe_val_every=0) · full 48-row Golden-Val48 runs at Step ${valEvery}${etaStr}`);
       document.getElementById('svg-test').innerHTML = `<text x="270" y="122" text-anchor="middle" fill="var(--muted)" font-size="13">${msg}</text>`;
       document.getElementById('svg-val').innerHTML = `<text x="270" y="122" text-anchor="middle" fill="var(--muted)" font-size="13">${msg}</text>`;
     } else {

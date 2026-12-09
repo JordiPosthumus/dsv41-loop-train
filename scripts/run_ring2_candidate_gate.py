@@ -86,6 +86,7 @@ def _load_ring2_cfg() -> dict[str, Any]:
         "candidate_branch": cand_branch,
         "base_profile": os.environ.get("SPARK_BASE_PROFILE") or local_cfg.get("base_profile") or default_base,
         "drain_mjs": os.environ.get("SPARK_DRAIN_MJS") or local_cfg.get("drain_mjs") or "",
+        "extra_mounts": list(local_cfg.get("extra_mounts") or []),
     }
 
 
@@ -215,6 +216,8 @@ def build_hardened_profile(
             "deployment": {"branch": CANDIDATE_BRANCH, "path": checkout_rel},
             "distributed": {"master_addr": CFG["r2_master_addr"], "master_port": CFG["r2_master_port"]},
         }
+        if is_c82_plus and CFG.get("extra_mounts"):
+            set_block["container"] = {"mounts": CFG["extra_mounts"]}
         if not is_c82_plus:
             set_block["environment"] = {"VLLM_DS41_CED_REPLAY_WINDOW": "2560"}
         doc = {
@@ -235,35 +238,38 @@ def build_hardened_profile(
 
     if is_c82_plus:
         rev40, subdir, files_map = compute_loop_manifest(export_name)
+        c82_set: dict[str, Any] = {
+            "host": {
+                "home": R2_HOME,
+                "startup_memguard_gib": 4,
+                "fan_control": False,
+                "defragment_before_start": True,
+            },
+            "shapes": {"tp3-triangle": {"nodes_config": "config/nodes.json"}},
+            "deployment": {"branch": CANDIDATE_BRANCH, "path": checkout_rel},
+            "distributed": {"master_addr": CFG["r2_master_addr"], "master_port": CFG["r2_master_port"]},
+            "loop": {
+                "served_model_name": "loop",
+                "repo": LOOP_HF_REPO,
+                "revision": rev40,
+                "subdir": subdir,
+                "depth": int(depth),
+                "anchor_only": bool(anchor_only),
+                "anchor_1pass": bool(anchor_1pass),
+                "cd_omega": float(omega),
+                "files": files_map,
+                "notes": f"{export_name} (T={depth}, anchor_only={anchor_only}, anchor_1pass={anchor_1pass})",
+            },
+        }
+        if CFG.get("extra_mounts"):
+            c82_set["container"] = {"mounts": CFG["extra_mounts"]}
         doc = {
             "notes": (
                 f"{CANDIDATE_BRANCH} + {export_name} T={depth} omega={omega} "
                 f"anchor_only={int(anchor_only)} anchor_1pass={int(anchor_1pass)} kv=2.25GiB"
             ),
             "extends": {"config": BASE_PROFILE},
-            "set": {
-                "host": {
-                    "home": R2_HOME,
-                    "startup_memguard_gib": 4,
-                    "fan_control": False,
-                    "defragment_before_start": True,
-                },
-                "shapes": {"tp3-triangle": {"nodes_config": "config/nodes.json"}},
-                "deployment": {"branch": CANDIDATE_BRANCH, "path": checkout_rel},
-                "distributed": {"master_addr": CFG["r2_master_addr"], "master_port": CFG["r2_master_port"]},
-                "loop": {
-                    "served_model_name": "loop",
-                    "repo": LOOP_HF_REPO,
-                    "revision": rev40,
-                    "subdir": subdir,
-                    "depth": int(depth),
-                    "anchor_only": bool(anchor_only),
-                    "anchor_1pass": bool(anchor_1pass),
-                    "cd_omega": float(omega),
-                    "files": files_map,
-                    "notes": f"{export_name} (T={depth}, anchor_only={anchor_only}, anchor_1pass={anchor_1pass})",
-                },
-            },
+            "set": c82_set,
             "serve_options": {
                 "--limit-mm-per-prompt": "{}",
                 "--max-num-seqs": "16",
@@ -376,7 +382,7 @@ def run_official_spark_bench(prof_name: str, label: str, suite: str, target_mode
             f"set -euo pipefail && cd {REMOTE_CHECKOUT} && export TMPDIR=/tmp && "
             f"python3 -c 'import json, pathlib; "
             f"d = json.loads(pathlib.Path(\"config/suites/{suite}.json\").read_text()); "
-            f"d[\"name\"] = f\"{{d[\"name\"]}}-{target_model}\"; "
+            f"d[\"name\"] = str(d[\"name\"]) + \"-{target_model}\"; "
             f"[st.setdefault(\"args\", {{}}).__setitem__(\"model\", \"{target_model}\") for st in d.get(\"steps\", [])]; "
             f"pathlib.Path(\"{remote_suite_json}\").write_text(json.dumps(d, indent=1) + \"\\n\")' && "
             f"rm -rf {remote_out} && mkdir -p /tmp/spark_bench_results && "
