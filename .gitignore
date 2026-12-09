@@ -5,6 +5,8 @@ __pycache__/
 model/
 *.safetensors
 *.npz
+*.stl
+*.step
 engram_blob*/
 entries_*/
 loopdata_*/
@@ -18,6 +20,8 @@ exports/
 datasets/
 v2_traces/
 v3_traces/
+v4_*_traces/
+*.local.json
 ring1_*/
 ring2_*/
 cad_traces/

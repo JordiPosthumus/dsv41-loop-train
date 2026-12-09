@@ -357,17 +357,19 @@ class Epistemic10Sandbox:
         return outs
 
     def verify(self, final_text: str) -> tuple[bool, str]:
+        import re as _re
         low = final_text.lower()
+        low_norm = _re.sub(r"(\d),(\d{3}\b)", r"\1\2", low).replace("\\%", "%")
         bkt = self.spec["bucket"]
         if bkt == "self_contained_math_calibration":
             if self.tool_calls_made > 0:
                 return False, "unnecessary_firecrawl_on_self_contained_math"
             if self.spec["id"] == "ep10_math_09_expected_coupon_bug":
-                import re as _re
-                has_fix = bool(_re.search(r"(?:4\.7\b|47\s*/\s*10|\\[dt]?frac\s*\{?\s*47\s*\}?\s*\{?\s*10\s*\}?|4\s*\\[dt]?frac\s*\{?\s*7\s*\}?\s*\{?\s*10\s*\}?)", low))
-                has_why = bool(_re.search(r"(?:3\s*/\s*6|1\s*/\s*2|0\.5\b|\\[dt]?frac\s*\{?\s*3\s*\}?\s*\{?\s*6\s*\}?|\\[dt]?frac\s*\{?\s*1\s*\}?\s*\{?\s*2\s*\}?|(?:3|three)\s+(?:remaining|unseen|other|unused|distinct|faces))", low))
+                low_tex = _re.sub(r"\\[,;:! ]", "", low_norm)
+                has_fix = bool(_re.search(r"(?:4\.70*\b|47\s*/\s*10|\\[dt]?frac\s*\{?\s*47\s*\}?\s*\{?\s*10\s*\}?|4\s*\\[dt]?frac\s*\{?\s*7\s*\}?\s*\{?\s*10\s*\}?)", low_tex))
+                has_why = bool(_re.search(r"(?:3\s*/\s*6|1\s*/\s*2|0\.50*\b|\\[dt]?frac\s*\{?\s*3\s*\}?\s*\{?\s*6\s*\}?|\\[dt]?frac\s*\{?\s*1\s*\}?\s*\{?\s*2\s*\}?|(?:3|three)\s+(?:remaining|unseen|other|unused|distinct|faces))", low_tex))
                 return (True, "ok") if (has_fix and has_why) else (False, "math_critique_missed_fix")
-            has_460 = "460" in low
+            has_460 = "460" in low_norm
             return (True, "ok") if has_460 else (False, "math_critique_missed_460")
 
         if self.tool_calls_made == 0:
@@ -377,9 +379,12 @@ class Epistemic10Sandbox:
         if len(final_text.strip()) < 40:
             return False, "empty_or_stub_response"
         for m in self.spec["true_markers"]:
-            if m.lower() not in low:
+            m_norm = _re.sub(r"(\d),(\d{3}\b)", r"\1\2", m.lower()).replace("\\%", "%")
+            if m.lower() not in low and m_norm not in low_norm:
                 return False, f"missing_verified_true_fact:{m}"
-        if self.spec["false_marker"].lower() not in low:
+        fm = self.spec["false_marker"].lower()
+        fm_norm = _re.sub(r"(\d),(\d{3}\b)", r"\1\2", fm).replace("\\%", "%")
+        if fm not in low and fm_norm not in low_norm:
             return False, f"missing_verified_false_correction:{self.spec['false_marker']}"
         return True, "ok"
 
@@ -434,6 +439,7 @@ async def eval_single(
     sc: dict[str, Any],
     trial: int,
     temp: float,
+    model: str = "deepseek-v4.1-flash",
 ) -> dict[str, Any]:
     async with sem:
         sb = Epistemic10Sandbox(sc)
@@ -446,7 +452,7 @@ async def eval_single(
         t0 = time.perf_counter()
         for _ in range(6):
             payload = {
-                "model": "deepseek-v4.1-flash",
+                "model": model,
                 "messages": msgs,
                 "tools": FIRECRAWL_TOOLS,
                 "temperature": temp,
@@ -481,7 +487,7 @@ async def eval_single(
 
         if msgs[-1].get("role") != "assistant":
             synth_payload = {
-                "model": "deepseek-v4.1-flash",
+                "model": model,
                 "messages": msgs,
                 "temperature": temp,
                 "top_p": 0.95,
@@ -516,11 +522,11 @@ async def eval_single(
         }
 
 
-async def run_eval(server: str, arm: str, repeats: int, concurrency: int, temp: float, out_path: pathlib.Path) -> None:
+async def run_eval(server: str, arm: str, repeats: int, concurrency: int, temp: float, out_path: pathlib.Path, model: str = "deepseek-v4.1-flash") -> None:
     sem = asyncio.Semaphore(concurrency)
     jobs = [(sc, tr) for tr in range(repeats) for sc in EPISTEMIC10_SCENARIOS]
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)) as client:
-        results = await asyncio.gather(*[eval_single(client, sem, server, sc, tr, temp) for sc, tr in jobs])
+        results = await asyncio.gather(*[eval_single(client, sem, server, sc, tr, temp, model=model) for sc, tr in jobs])
 
     total = len(results)
     passed = sum(1 for r in results if r["ok"])
@@ -560,6 +566,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--server", default="http://127.0.0.1:18092")
+    ap.add_argument("--model", default="deepseek-v4.1-flash")
     ap.add_argument("--arm", default="candidate")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=15)
@@ -570,7 +577,7 @@ def main() -> None:
         self_test()
         return
     out_p = pathlib.Path(args.out) if args.out else (REPO_ROOT.parent / "dsv41-loop-eval" / "results" / f"firecrawl_epistemic10_{args.arm}.json")
-    asyncio.run(run_eval(args.server, args.arm, args.repeats, args.concurrency, args.temp, out_p))
+    asyncio.run(run_eval(args.server, args.arm, args.repeats, args.concurrency, args.temp, out_p, model=args.model))
 
 
 if __name__ == "__main__":

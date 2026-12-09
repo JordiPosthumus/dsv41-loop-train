@@ -330,7 +330,7 @@ def _get_triton_lora_kernels() -> tuple[Any, Any]:
             mant = b_u8 & 0x07
             norm_f32 = (sign_bit | ((exp + 120) << 23) | (mant << 20)).to(tl.float32, bitcast=True)
             sub_mag = ((121 << 23) | (mant << 20)).to(tl.float32, bitcast=True) - tl.full(
-                (1, 1), 0.00390625, dtype=tl.float32
+                (1, 1), 0.015625, dtype=tl.float32
             )
             sub_f32 = (sub_mag.to(tl.int32, bitcast=True) | sign_bit).to(tl.float32, bitcast=True)
             v_f32 = tl.where(exp == 0, sub_f32, norm_f32)

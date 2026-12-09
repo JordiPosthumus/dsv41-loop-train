@@ -100,6 +100,7 @@ class DPOConfig:
     gm_lr_mult: float = 10.0
     lora_lr: float = 1e-5
     tie_stream_gates: bool = False
+    turn_norm_dsml: bool = False
     wd: float = 0.01
     warmup_frac: float = 0.10
     min_lr_ratio: float = 0.10
@@ -155,13 +156,43 @@ def _mean_logp_masked(
     return lp_sum / denom
 
 
-def _dpo_margin_masks(pos_row: dict[str, Any], neg_row: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _normalize_contiguous_turn_spans(mask: np.ndarray) -> np.ndarray:
+    """Reweight each contiguous `> 0` assistant turn span `S_u` (`u = 1..U`) by `bar_L / |S_u|`
+    so every assistant turn contributes exact `1/U` weight to the DPO margin and gradient while
+    preserving `mask.sum()` (`0-ULP` identity when `U <= 1`)."""
+    out = mask.astype(np.float32, copy=True)
+    pos_idx = np.flatnonzero(out > 0.0)
+    if len(pos_idx) == 0:
+        return out
+    splits = np.where(np.diff(pos_idx) > 1)[0] + 1
+    groups = np.split(pos_idx, splits)
+    if len(groups) <= 1:
+        return out
+    sums = [float(out[g].sum()) for g in groups]
+    bar_l = sum(sums) / float(len(groups))
+    for g, lu in zip(groups, sums):
+        if lu > 0.0:
+            out[g] *= np.float32(bar_l / lu)
+    return out
+
+
+def _dpo_margin_masks(
+    pos_row: dict[str, Any],
+    neg_row: dict[str, Any],
+    *,
+    turn_norm_dsml: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return `(m_dpo_pos, m_dpo_neg, m_rpo_pos)` over `ids[ls:]`:
     1. Zeros out any exact shared prefix between `pos` and `neg` completions so shared tokens never receive
        length-inversion `(1/N_+ - 1/N_-)` gradients.
     2. On single-turn `long_pass` pairs (where `rejected_long_pass` has verified passing code!), restricts
        `m_dpo_pos` and `m_dpo_neg` strictly to `<think>...</think>` so negative gradients NEVER unlearn verified code,
        while `m_rpo_pos` continues supervising the full chosen response (`<think>` + code/answer).
+    3. When `turn_norm_dsml=True` (`TB-GAE` Turn-Boundary Skip-Observation credit from `Terminal-RSI` arXiv:2610.22192),
+       multi-turn `<|DSML|>` pairs (excluding `same_outcome_bloated_cost` and pure `<think>` spirals) mask `<think>` in
+       the DPO margin (when `>= 8` post-think action tokens remain on both sides; `m_rpo_pos` keeps full supervision)
+       and normalize each contiguous assistant turn span to equal `1/U` weight so long final patch/report turns never
+       drown out early Turn-1/Turn-2 inspection and tool-ordering decisions.
     """
     m_pos = _sup_mask_for_row(pos_row).copy()
     m_neg = _sup_mask_for_row(neg_row).copy()
@@ -169,17 +200,18 @@ def _dpo_margin_masks(pos_row: dict[str, Any], neg_row: dict[str, Any]) -> tuple
 
     pos_ids, pos_ls = pos_row["input_ids"], int(pos_row["loss_start"])
     neg_ids, neg_ls = neg_row["input_ids"], int(neg_row["loss_start"])
+    contrast = str(neg_row.get("dpo_contrast") or "")
 
     # Restrict DPO contrast to <think>...</think> on single-turn verified long_pass AND multi-turn same_outcome_bloated_cost
     # pairs so brevity gradients never unlearn valid <|DSML|> tool calls, while keeping full tool-call contrast on
     # same_outcome_process_errors / causal-batching protocol errors and verify_fail pairs!
-    if neg_row.get("dpo_contrast") == "long_pass":
+    if contrast == "long_pass":
         p_te = pos_row.get("think_end")
         n_te = neg_row.get("think_end")
         if p_te is not None and n_te is not None and int(p_te) >= pos_ls and int(n_te) >= neg_ls:
             m_pos[int(p_te) - pos_ls + 1 :] = 0.0
             m_neg[int(n_te) - neg_ls + 1 :] = 0.0
-    elif str(neg_row.get("dpo_contrast") or "") == "same_outcome_bloated_cost":
+    elif contrast == "same_outcome_bloated_cost":
         p_spans = pos_row.get("think_spans") or []
         n_spans = neg_row.get("think_spans") or []
         if p_spans and n_spans:
@@ -205,6 +237,21 @@ def _dpo_margin_masks(pos_row: dict[str, Any], neg_row: dict[str, Any]) -> tuple
         if cp > 0 and m_pos[cp:].sum() >= 1.0 and m_neg[cp:].sum() >= 1.0:
             m_pos[:cp] = 0.0
             m_neg[:cp] = 0.0
+
+    # TB-GAE Turn-Boundary Skip-Observation credit on multi-turn <|DSML|> trajectories
+    if turn_norm_dsml and pos_row.get("dpo_schema") == "multiturn_agent" and contrast != "same_outcome_bloated_cost":
+        if "spiral" not in contrast:
+            p_act = m_pos.copy()
+            for a, b in pos_row.get("think_spans") or []:
+                p_act[max(0, int(a) - pos_ls) : max(0, int(b) - pos_ls + 1)] = 0.0
+            n_act = m_neg.copy()
+            for a, b in neg_row.get("think_spans") or []:
+                n_act[max(0, int(a) - neg_ls) : max(0, int(b) - neg_ls + 1)] = 0.0
+            if p_act.sum() >= 8.0 and n_act.sum() >= 8.0:
+                m_pos = p_act
+                m_neg = n_act
+        m_pos = _normalize_contiguous_turn_spans(m_pos)
+        m_neg = _normalize_contiguous_turn_spans(m_neg)
 
     if m_pos.sum() < 1.0:
         m_pos = m_rpo_pos.copy()
@@ -241,7 +288,9 @@ def _pair_grads(
 
     pos_ids, pos_ls = pos_row["input_ids"], int(pos_row["loss_start"])
     neg_ids, neg_ls = neg_row["input_ids"], int(neg_row["loss_start"])
-    m_dpo_pos, m_dpo_neg, m_rpo_pos = _dpo_margin_masks(pos_row, neg_row)
+    m_dpo_pos, m_dpo_neg, m_rpo_pos = _dpo_margin_masks(
+        pos_row, neg_row, turn_norm_dsml=cfg.turn_norm_dsml,
+    )
     m_kl_neg = _sup_mask_for_row(neg_row)
     n_pos_dpo = max(1.0, float(m_dpo_pos.sum()))
     n_neg_dpo = max(1.0, float(m_dpo_neg.sum()))
@@ -556,6 +605,8 @@ def main() -> None:
     ap.add_argument("--gm-lr-mult", type=float, default=15.0)
     ap.add_argument("--lora-lr", type=float, default=1e-5)
     ap.add_argument("--tie-stream-gates", action="store_true")
+    ap.add_argument("--turn-norm-dsml", action="store_true",
+                    help="TB-GAE per-turn <|DSML|> action normalization on multi-turn DPO pairs")
     ap.add_argument("--low-mem", action="store_true", help="Disable keep_ffn_side/keep_attn_side for long multi-turn pairs")
     ap.add_argument("--max-tokens", type=int, default=28672)
     ap.add_argument("--long-row-tokens", type=int, default=12000, help="Cap depth at 2 when pos+neg tokens exceed this")
@@ -642,6 +693,7 @@ def main() -> None:
         gm_lr_mult=args.gm_lr_mult,
         lora_lr=args.lora_lr,
         tie_stream_gates=bool(args.tie_stream_gates),
+        turn_norm_dsml=bool(args.turn_norm_dsml),
         seed=args.seed,
         ckpt_every=args.ckpt_every,
     )

@@ -408,6 +408,36 @@ def _build_snapshot() -> dict[str, Any]:
     w2b_rows = _read_jsonl(w2b_dir / "ac6_w2b_sft_winners.jsonl")
     w2b_dpo_rows = _read_jsonl(w2b_dir / "ac6_w2b_dpo_pairs.jsonl")
     w2b_skip_rows = _read_jsonl(w2b_dir / "ac6_w2b_skipped.jsonl")
+
+    extra_wave_specs = [
+        ("w2c", WORK / "v4_wave2c_protocol_traces", "w2c_sft_winners.jsonl", "w2c_dpo_pairs.jsonl", "w2c_skipped.jsonl", "AC-6 W2C"),
+        ("w2d", WORK / "v4_wave2d_neutral_traces", "w2d_sft_winners.jsonl", "w2d_dpo_pairs.jsonl", "w2d_skipped.jsonl", "AC-6 W2D"),
+        ("w2e", WORK / "v4_wave2e_idfree_traces", "w2e_sft_winners.jsonl", "w2e_dpo_pairs.jsonl", "w2e_skipped.jsonl", "AC-6 W2E"),
+        ("w2f", WORK / "v4_wave2f_polite_traces", "w2f_sft_winners.jsonl", "w2f_dpo_pairs.jsonl", "w2f_skipped.jsonl", "AC-6 W2F"),
+        ("w2g", WORK / "v4_wave2g_frontier_traces", "w2g_sft_winners.jsonl", "w2g_dpo_pairs.jsonl", "w2g_skipped.jsonl", "AC-6 W2G"),
+        ("w2h", WORK / "v4_wave2h_firecrawl_traces", "w2h_sft_winners.jsonl", "w2h_dpo_pairs.jsonl", "w2h_skipped.jsonl", "AC-7 W2H"),
+        ("w2i", WORK / "v4_wave2i_spatial_rsi_traces", "w2i_sft_winners.jsonl", "w2i_dpo_pairs.jsonl", "w2i_skipped.jsonl", "AC-7.1 c81 W2I"),
+        ("w2j", WORK / "v4_wave2j_rest_em_traces", "w2j_sft_winners.jsonl", "w2j_dpo_pairs.jsonl", "w2j_skipped.jsonl", "AC-7.1 c81 W2J"),
+        ("w3", WORK / "v4_wave3_ac9_seed_traces", "w3_sft_winners.jsonl", "w3_dpo_pairs.jsonl", "w3_skipped.jsonl", "AC-7.1 c81 W3-CAD3D"),
+    ]
+    extra_sft_rows: list[tuple[str, str, dict[str, Any]]] = []
+    extra_dpo_rows: list[tuple[str, dict[str, Any]]] = []
+    extra_skip_rows: list[tuple[str, dict[str, Any]]] = []
+    for wtag, wdir, sft_f, dpo_f, skip_f, ptag in extra_wave_specs:
+        for r in _read_jsonl(wdir / sft_f):
+            extra_sft_rows.append((wtag, ptag, r))
+        for r in _read_jsonl(wdir / dpo_f):
+            extra_dpo_rows.append((wtag, r))
+        for r in _read_jsonl(wdir / skip_f):
+            extra_skip_rows.append((wtag, r))
+        stp = wdir / "live_status.json"
+        if stp.is_file() and stp.stat().st_mtime >= ac5_status_mtime:
+            try:
+                ac5_status_mtime = stp.stat().st_mtime
+                ac5_live = json.loads(stp.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
     if w2b_status_p.is_file() and w2b_status_p.stat().st_mtime > ac5_status_mtime:
         try:
             ac5_status_mtime = w2b_status_p.stat().st_mtime
@@ -428,6 +458,9 @@ def _build_snapshot() -> dict[str, Any]:
     for sr in w2b_skip_rows:
         sb = str(sr.get("bucket") or "")
         ac5_b_skip["b2" if "longrepo" in sb else ("b3" if "grounded" in sb else "b1")] += 1
+    for wtag, sr in extra_skip_rows:
+        sb = str(sr.get("bucket") or "")
+        ac5_b_skip["w2i" if wtag == "w2i" else ("b2" if ("rsi" in sb or "protocol" in sb or "firecrawl" in sb) else "b3")] += 1
     for dr in ac5_dpo_rows:
         dsrc = str(dr.get("source") or "")
         if "b2" in dsrc:
@@ -439,12 +472,27 @@ def _build_snapshot() -> dict[str, Any]:
     for dr in w2b_dpo_rows:
         dsrc = str(dr.get("source") or "")
         ac5_b_dpo["b2" if "longrepo" in dsrc else ("b3" if "grounded" in dsrc else "b1")] += 1
+    for wtag, dr in extra_dpo_rows:
+        ac5_b_dpo["w2i" if wtag == "w2i" else "w2cdegh"] += 1
 
-    for r in (ac5_rows + w2b_rows):
+    all_wave2_tagged: list[tuple[str, str, dict[str, Any]]] = (
+        [("w2a", "AC-5 T=2", r) for r in ac5_rows]
+        + [("w2b", "AC-6 W2B", r) for r in w2b_rows]
+        + extra_sft_rows
+    )
+
+    for wtag, default_ptag, r in all_wave2_tagged:
         meta = r.get("meta") or {}
         raw_bkt = str(r.get("bucket") or "b1")
-        is_w2b = raw_bkt.startswith("w2b_")
-        bkt = ("b2" if "longrepo" in raw_bkt else ("b3" if "grounded" in raw_bkt else "b1")) if is_w2b else raw_bkt
+        is_w2b = (wtag == "w2b")
+        if wtag == "w2i":
+            bkt = "w2i"
+        elif wtag in ("w2c", "w2d", "w2e", "w2f", "w2g", "w2h"):
+            bkt = "w2cdegh"
+        elif is_w2b:
+            bkt = "b2" if "longrepo" in raw_bkt else ("b3" if "grounded" in raw_bkt else "b1")
+        else:
+            bkt = raw_bkt
         ac5_b_kept[bkt] += 1
         wt = int(meta.get("completion_tokens") or 0)
         mt = int(round(float(meta.get("median_pass_tokens") or wt)))
@@ -470,22 +518,32 @@ def _build_snapshot() -> dict[str, Any]:
 
         msgs = r.get("messages") or []
         u_txt = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
+        last_asst = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "assistant" and m.get("content")), "")
         src_lbl = str(r.get("source") or f"ac5_t2_{bkt}")
         eff_val: Any = "Dir" if str(r.get("mode") or "") == "direct" else 75
         source_counts[src_lbl] += 1
         eff_counts[str(eff_val)] += 1
-        if is_w2b:
+        if wtag == "w2i":
+            ver_lbl = "SPR_repo_pytest+hid" if "rsi" in raw_bkt else ("scipy_sympy_nx" if "nonlinear" in raw_bkt else "O3_det_Burnside")
+            pol_tag = "AC-7.1 c81"
+        elif wtag in ("w2c", "w2d", "w2e", "w2f", "w2g", "w2h"):
+            ver_lbl = f"{wtag}_verified"
+            pol_tag = default_ptag
+        elif is_w2b:
             ver_lbl = "pytest+antirep" if "longrepo" in raw_bkt else ("conflict_json" if "grounded" in raw_bkt else "constructive_N40k")
             pol_tag = "AC-6 W2B"
         else:
             ver_lbl = "pytest_immutable_pub+hid" if bkt == "b2" else ("16pt_rtol_1e-8" if bkt == "b3" else "N>=50k_stress+prop")
             pol_tag = "AC-6 T=2" if "candidate-6" in str(r.get("policy") or "") else "AC-5 T=2"
+        preview_str = u_txt[:420]
+        if last_asst:
+            preview_str += "\n\n--- WINNER OUTPUT PREVIEW ---\n" + last_asst[-360:]
         items.append({
-            "id": r.get("id", "ac5").replace("ac5_b1_ac5_b1_", "ac5_b1_").replace("ac5_b3_ac5_b3_", "ac5_b3_"),
+            "id": str(r.get("id", "ac5")).replace("ac5_b1_ac5_b1_", "ac5_b1_").replace("ac5_b3_ac5_b3_", "ac5_b3_"),
             "wave": "ac5",
             "source": src_lbl,
             "effort": eff_val,
-            "track": "ac6_wave2b_ood" if is_w2b else "ac5_onpolicy_t2",
+            "track": f"{wtag}_onpolicy_t2",
             "probes": f"{pol_tag} · {ver_lbl} · m={mv}/{nt}",
             "m_valid": mv,
             "rollouts": nt,
@@ -499,28 +557,47 @@ def _build_snapshot() -> dict[str, Any]:
             "p_bot5": 0.0,
             "valid_toks": vtoks,
             "is_summary_toks": is_sum,
-            "temp": float(meta.get("temp") or (0.65 if bkt == "b2" else 0.72)),
+            "temp": float(meta.get("temp") or 0.70),
             "verify": ver_lbl,
             "finished_at": str(meta.get("finished_at") or ""),
-            "prompt_preview": u_txt[:420],
+            "prompt_preview": preview_str,
         })
 
-    w2b_started = bool(w2b_status_p.is_file() or w2b_rows or w2b_skip_rows)
-    ac5_processed = len(ac5_rows) + len(ac5_skip_rows) + len(w2b_rows) + len(w2b_skip_rows)
-    ac5_total_tasks = 84 if w2b_started else 48
-    ac5_active = bool(ac5_status_mtime > 0 and (now - float(ac5_live.get("updated_epoch") or ac5_status_mtime)) < 900 and ac5_processed < ac5_total_tasks)
-    ac5_sft_p = ac5_dir / "ac5_t2_sft_winners.jsonl"
-    ac5_earliest = float(ac5_live.get("started_at") or 0.0)
-    if ac5_sft_p.is_file():
-        st_sft = ac5_sft_p.stat()
-        birth = getattr(st_sft, "st_birthtime", st_sft.st_mtime) - 540.0
-        ac5_earliest = min(ac5_earliest, birth) if ac5_earliest > 0 else birth
+    w2i_kept_n = sum(1 for wt_k, _, _ in extra_sft_rows if wt_k == "w2i")
+    w2i_skip_n = sum(1 for wt_k, _ in extra_skip_rows if wt_k == "w2i")
+    w2i_dpo_n = sum(1 for wt_k, _ in extra_dpo_rows if wt_k == "w2i")
+    live_is_w2i = "2I" in str(ac5_live.get("wave") or "")
+    live_lanes = ac5_live.get("active_lanes") or {}
+
+    if live_is_w2i:
+        ac5_processed = w2i_kept_n + w2i_skip_n
+        ac5_total_tasks = 26
+        ac5_active = bool(live_lanes) or (ac5_processed < ac5_total_tasks and (now - float(ac5_live.get("updated_epoch") or ac5_status_mtime)) < 900)
+        ac5_earliest = float(ac5_live.get("started_at") or now)
+    else:
+        w2b_started = bool(w2b_status_p.is_file() or w2b_rows or w2b_skip_rows)
+        ac5_processed = len(all_wave2_tagged) + len(ac5_skip_rows) + len(w2b_skip_rows) + len(extra_skip_rows)
+        ac5_total_tasks = max(84 if w2b_started else 48, ac5_processed)
+        ac5_active = bool(live_lanes) and (now - float(ac5_live.get("updated_epoch") or ac5_status_mtime)) < 900
+        ac5_earliest = float(ac5_live.get("started_at") or 0.0)
     ac5_elapsed_s = max(1.0, (now - ac5_earliest)) if ac5_earliest > 0 else 0.0
     ac5_rate_hr = (ac5_processed / (ac5_elapsed_s / 3600.0)) if (ac5_elapsed_s > 30.0 and ac5_processed > 0) else 0.0
     ac5_rem = max(0, ac5_total_tasks - ac5_processed)
     ac5_eta_hr = (ac5_rem / ac5_rate_hr) if ac5_rate_hr > 0.1 else None
 
     merged_inflight: dict[str, Any] = {}
+    if live_lanes and (now - float(ac5_live.get("updated_epoch") or ac5_status_mtime)) < 900:
+        for lane_k, st in live_lanes.items():
+            tid_s = str(st.get("task_id") or lane_k)
+            merged_inflight[f"[{lane_k}] {tid_s}"] = {
+                "effort": 75,
+                "phase": str(st.get("phase") or "Wave-2I"),
+                "m": int(st.get("m") or 0),
+                "m_target": int(st.get("m_target") or 5),
+                "rollouts": int(st.get("rollouts_done") or 0),
+                "valid_toks": sorted(int(x) for x in (st.get("valid_toks") or [])),
+                "kind": str(st.get("bucket") or ""),
+            }
     if status_p.is_file() and (now - status_p.stat().st_mtime) < 900:
         for k, v in (live.get("in_flight") or {}).items():
             merged_inflight[f"[R1] {k}"] = dict(v)
@@ -573,27 +650,32 @@ def _build_snapshot() -> dict[str, Any]:
         "items": list(reversed(items)),
         "ac5": {
             "active": ac5_active,
+            "is_w2i": live_is_w2i,
             "phase": "running" if ac5_active else ("complete" if ac5_processed >= ac5_total_tasks else "idle"),
-            "policy": ac5_live.get("policy", "adapter-candidate-5 (T=2, omega=0.0, effort=75)"),
-            "slots_per_ring": int(ac5_live.get("slots_per_ring") or 8),
-            "total_slot_budget": int(ac5_live.get("total_slot_budget") or 16),
+            "policy": ac5_live.get("policy", "adapter-candidate-7.1 + candidate-81 (T=2, effort=75)"),
+            "slots_per_ring": int(ac5_live.get("slots_per_ring") or 14),
+            "total_slot_budget": int(ac5_live.get("total_slot_budget") or 28),
             "inflight_by_ring": ac5_live.get("inflight_by_ring") or {},
             "external_est_by_ring": ac5_live.get("external_est_by_ring") or {},
             "total_tasks": ac5_total_tasks,
             "processed": ac5_processed,
-            "kept": len(ac5_rows) + len(w2b_rows),
-            "skipped": len(ac5_skip_rows) + len(w2b_skip_rows),
-            "dpo_total": len(ac5_dpo_rows) + len(w2b_dpo_rows),
-            "b1_kept": ac5_b_kept["b1"], "b1_total": 24 if w2b_started else 12, "b1_skip": ac5_b_skip["b1"], "b1_dpo": ac5_b_dpo["b1"],
-            "b2_kept": ac5_b_kept["b2"], "b2_total": 36 if w2b_started else 24, "b2_skip": ac5_b_skip["b2"], "b2_dpo": ac5_b_dpo["b2"],
-            "b3_kept": ac5_b_kept["b3"], "b3_total": 24 if w2b_started else 12, "b3_skip": ac5_b_skip["b3"], "b3_dpo": ac5_b_dpo["b3"],
+            "kept": w2i_kept_n if live_is_w2i else len(all_wave2_tagged),
+            "all_wave2_sft": len(all_wave2_tagged),
+            "skipped": w2i_skip_n if live_is_w2i else (len(ac5_skip_rows) + len(w2b_skip_rows) + len(extra_skip_rows)),
+            "dpo_total": w2i_dpo_n if live_is_w2i else (len(ac5_dpo_rows) + len(w2b_dpo_rows) + len(extra_dpo_rows)),
+            "all_wave2_dpo": len(ac5_dpo_rows) + len(w2b_dpo_rows) + len(extra_dpo_rows),
+            "w2i_kept": w2i_kept_n, "w2i_skip": w2i_skip_n, "w2i_dpo": w2i_dpo_n,
+            "w2cdegh_kept": ac5_b_kept["w2cdegh"], "w2cdegh_dpo": ac5_b_dpo["w2cdegh"],
+            "b1_kept": ac5_b_kept["b1"], "b1_total": 24, "b1_skip": ac5_b_skip["b1"], "b1_dpo": ac5_b_dpo["b1"],
+            "b2_kept": ac5_b_kept["b2"], "b2_total": 36, "b2_skip": ac5_b_skip["b2"], "b2_dpo": ac5_b_dpo["b2"],
+            "b3_kept": ac5_b_kept["b3"], "b3_total": 24, "b3_skip": ac5_b_skip["b3"], "b3_dpo": ac5_b_dpo["b3"],
             "elapsed_min": round(ac5_elapsed_s / 60.0, 1),
             "rate_per_hr": round(ac5_rate_hr, 1),
             "eta_hr": round(ac5_eta_hr, 2) if ac5_eta_hr is not None else None,
             "avg_win_tok": round(statistics.mean(ac5_win_toks)) if ac5_win_toks else 0,
             "avg_med_tok": round(statistics.mean(ac5_med_toks)) if ac5_med_toks else 0,
             "avg_m": round(statistics.mean(ac5_m_vals), 1) if ac5_m_vals else 0.0,
-            "m_target": 16,
+            "m_target": 5 if live_is_w2i else 16,
             "avg_compression_pct": round((1.0 - statistics.mean(ac5_ratios)) * 100.0, 1) if ac5_ratios else 0.0,
             "v3_archive_sft": v3_total_sft,
             "v3_archive_dpo": v3_total_dpo,
@@ -1054,8 +1136,9 @@ function render(d) {
   const isAc5View = (waveMode === "ac5");
   const isRetPhase = (!isAc5View && d.phase === "stock_thinking_ret" && d.kept === 0);
 
-  const polShort = String(ac5.policy || "").includes("candidate-6") ? "AC-6" : "AC-5";
-  document.getElementById("wbtn-ac5").textContent = `Wave 2: ${polShort} T=2 (${ac5.kept ?? 0}/${ac5.total_tasks ?? 48})`;
+  const polStr = String(ac5.policy || "");
+  const polShort = polStr.includes("7.1") ? "AC-7.1 c81" : (polStr.includes("candidate-6") ? "AC-6" : "AC-5");
+  document.getElementById("wbtn-ac5").textContent = `Wave 2 (${polShort}): ${ac5.all_wave2_sft ?? ac5.kept ?? 0} SFT (Live W2I ${ac5.kept ?? 0}/${ac5.total_tasks ?? 26})`;
   document.getElementById("wbtn-v3").textContent = `Wave 1 Archive: Stock T=1 (${ac5.v3_archive_sft ?? 722})`;
 
   document.getElementById("md-rings").textContent =
@@ -1067,18 +1150,18 @@ function render(d) {
     const ext1 = (ac5.external_est_by_ring || {})["18091"] ?? Math.max(0, (r1.running ?? 0) - inf1);
     const ext2 = (ac5.external_est_by_ring || {})["18092"] ?? Math.max(0, (r2.running ?? 0) - inf2);
     const spr = ac5.slots_per_ring ?? 14;
-    const totBud = ac5.total_slot_budget ?? spr;
+    const totBud = ac5.total_slot_budget ?? (spr * 2);
 
-    document.getElementById("hdr-title").textContent = `DS4.1 On-Policy T=2 (${polShort}) Deep-Wilks Data-Gen Studio`;
+    document.getElementById("hdr-title").textContent = `DS4.1 On-Policy T=2 (${polShort}) Anti-Benchmax & SPR Data-Gen Studio`;
     document.getElementById("hdr-sub").textContent =
-      `Policy: ${ac5.policy || "AC-6 T=2"} · Ring 1 Dedicated ${totBud}/16 Seats (≤14/16 StarGate Auto-Yield) · Two-Stage Deep Wilks (m=${ac5.m_target || 16})`;
+      `Policy: ${ac5.policy || "AC-7.1 + c81"} · Dual-Ring ${totBud}/32 Seats (≤14/16/ring Instant StarGate Yield) · Wave 2I 3D/O(3)/SPR (m=${ac5.m_target || 5})`;
     document.getElementById("phase-txt").textContent =
-      `${ac5.phase || "running"} · :18091 (${inf1} / ${totBud} gen slots, m=${ac5.m_target || 16})`;
+      `${ac5.phase || "running"} · R1=${inf1}/${spr} + R2=${inf2}/${spr} (${inf1 + inf2}/${totBud} slots, m=${ac5.m_target || 5})`;
 
-    document.getElementById("kl-kept").textContent = `Wave 2 (${polShort} Active) Certified`;
-    document.getElementById("k-kept").textContent = `${ac5.kept ?? 0} / ${ac5.total_tasks ?? 48}`;
+    document.getElementById("kl-kept").textContent = ac5.is_w2i ? `Wave 2I (${polShort}) Live` : `Wave 2 (${polShort}) Certified`;
+    document.getElementById("k-kept").textContent = `${ac5.kept ?? 0} / ${ac5.total_tasks ?? 26}`;
     document.getElementById("k-ret").textContent =
-      `Processed: ${ac5.processed ?? 0}/${ac5.total_tasks ?? 48} · Skipped: ${ac5.skipped ?? 0} · DPO: ${ac5.dpo_total ?? 0}`;
+      `Processed: ${ac5.processed ?? 0}/${ac5.total_tasks ?? 26} · Skip: ${ac5.skipped ?? 0} · W2I DPO: ${ac5.dpo_total ?? 0} (All W2: ${ac5.all_wave2_sft ?? 0} SFT / ${ac5.all_wave2_dpo ?? 0} DPO)`;
 
     document.getElementById("k-eta").textContent =
       ac5.eta_hr !== null && ac5.eta_hr !== undefined ? `~${ac5.eta_hr}h left` : (ac5.phase === "complete" ? "Done" : "Estimating...");
@@ -1089,28 +1172,30 @@ function render(d) {
       ? `Avg Win ${ac5.avg_win_tok}t vs Med ${ac5.avg_med_tok}t`
       : `Waiting for next ${polShort} winner...`;
 
-    document.getElementById("k-m").textContent = ac5.kept ? `${ac5.avg_m} / ${ac5.m_target ?? 16}` : `— / ${ac5.m_target ?? 16}`;
-    const eqAc5 = ac5.avg_m > 0 ? (100 / (ac5.avg_m + 1)).toFixed(1) : "5.9";
-    document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eqAc5}% (strict e=75, max 24 tries)`;
+    document.getElementById("k-m").textContent = ac5.kept ? `${ac5.avg_m} / ${ac5.m_target ?? 5}` : `— / ${ac5.m_target ?? 5}`;
+    const eqAc5 = ac5.avg_m > 0 ? (100 / (ac5.avg_m + 1)).toFixed(1) : "16.7";
+    document.getElementById("k-q").textContent = `Avg E[quantile] ≈ ${eqAc5}% (strict e=75, 0 MCQs)`;
 
-    document.getElementById("kl-eff").textContent = "Ring 1 Load & Guard";
-    document.getElementById("k-eff").textContent = `R1: ${inf1}/${totBud} (R2: Solo Bench)`;
+    document.getElementById("kl-eff").textContent = "Dual-Ring Load & StarGate Guard";
+    document.getElementById("k-eff").textContent = `R1: ${inf1}/${spr} · R2: ${inf2}/${spr}`;
     document.getElementById("k-drop").textContent =
-      `StarGate ext: R1=${ext1} (≥2 free slots enforced; R2 drained)`;
+      `StarGate ext: R1=${ext1}, R2=${ext2} (instant yield to 0 on ext≥1)`;
 
-    const pctAc5 = Math.min(100, Math.round(((ac5.processed ?? 0) / Math.max(1, ac5.total_tasks ?? 48)) * 100));
-    document.getElementById("p-title").textContent = `Overall Wave 2A→2B (${polShort} T=2) Clean-Room Progress`;
+    const pctAc5 = Math.min(100, Math.round(((ac5.processed ?? 0) / Math.max(1, ac5.total_tasks ?? 26)) * 100));
+    document.getElementById("p-title").textContent = ac5.is_w2i
+      ? `Live Wave 2I (${polShort} · 3D Spatial / O(3) Symmetry / Nonlinear / SPR Repos) Progress`
+      : `Overall Wave 2 (${polShort} T=2) Clean-Room Progress`;
     document.getElementById("p-pct").textContent =
-      `Wave 2 (${polShort} On-Policy T=2): ${pctAc5}% (${ac5.processed ?? 0}/${ac5.total_tasks ?? 48} tasks · ${ac5.kept ?? 0} winners, ${ac5.skipped ?? 0} gated)`;
+      `Wave 2I (${polShort}): ${pctAc5}% (${ac5.processed ?? 0}/${ac5.total_tasks ?? 26} tasks · ${ac5.kept ?? 0} winners, ${ac5.skipped ?? 0} gated, ${ac5.dpo_total ?? 0} DPO)`;
     document.getElementById("p-bar").style.width = pctAc5 + "%";
 
     document.getElementById("md-title").textContent =
-      `Wave 2 (${polShort} T=2) Clean-Room Frontier Buckets (0 Benchmark 13-Gram Overlap · Effort=75 Strict)`;
+      `Wave 2A→2I (${polShort}) Clean-Room Frontier Buckets (0 Benchmark 13-Gram Overlap · 0 MCQs · Effort=75 Strict)`;
     document.getElementById("md-kpis").innerHTML = `
-      <div class="kpi"><div class="k">Bucket 1 · AtCoder Hard (N≥50k)</div><div class="v" style="color:var(--accent);">${ac5.b1_kept ?? 0} / ${ac5.b1_total ?? 12}</div><div class="s">TLE stress + prop · ${ac5.b1_skip ?? 0} skip · ${ac5.b1_dpo ?? 0} DPO</div></div>
-      <div class="kpi"><div class="k">Bucket 2 · Immutable &lt;DSML&gt; Repos</div><div class="v" style="color:var(--green);">${ac5.b2_kept ?? 0} / ${ac5.b2_total ?? 24}</div><div class="s">SHA-256 tests · causal gate · ${ac5.b2_dpo ?? 0} DPO</div></div>
-      <div class="kpi"><div class="k">Bucket 3 · Graduate Science</div><div class="v" style="color:var(--purple);">${ac5.b3_kept ?? 0} / ${ac5.b3_total ?? 12}</div><div class="s">16-pt rtol=1e-8 · ${ac5.b3_skip ?? 0} skip · ${ac5.b3_dpo ?? 0} DPO</div></div>
-      <div class="kpi"><div class="k">AC-5 &lt;think&gt;-Masked DPO Bank</div><div class="v" style="color:var(--cyan);">${ac5.dpo_total ?? 0}</div><div class="s">B1 ≥1800t floor · B3 ≥900t floor</div></div>
+      <div class="kpi"><div class="k">Wave 2I · 3D/O(3) &amp; SPR (Live)</div><div class="v" style="color:var(--green);">${ac5.w2i_kept ?? 0} / 26</div><div class="s">${ac5.w2i_skip ?? 0} skip · ${ac5.w2i_dpo ?? 0} SPR/3D DPO</div></div>
+      <div class="kpi"><div class="k">Waves 2C–2H · Protocol/Frontier</div><div class="v" style="color:var(--accent);">${ac5.w2cdegh_kept ?? 0}</div><div class="s">Protocol + Firecrawl + Frontier · ${ac5.w2cdegh_dpo ?? 0} DPO</div></div>
+      <div class="kpi"><div class="k">Waves 2A–2B · Code &amp; Science</div><div class="v" style="color:var(--purple);">${(ac5.b1_kept ?? 0) + (ac5.b2_kept ?? 0) + (ac5.b3_kept ?? 0)}</div><div class="s">AtCoder + &lt;DSML&gt; Repos + Science</div></div>
+      <div class="kpi"><div class="k">Total Wave 2A–2I On-Policy Bank</div><div class="v" style="color:var(--cyan);">${ac5.all_wave2_sft ?? 0} SFT</div><div class="s"><b>${ac5.all_wave2_dpo ?? 0}</b> verified Wave-2 DPO pairs</div></div>
       <div class="kpi"><div class="k">Wave 1 Stock T=1 Archive</div><div class="v" style="color:var(--muted);">${ac5.v3_archive_sft ?? 722}</div><div class="s">${ac5.v3_archive_dpo ?? 653} archive DPO (switch wave above)</div></div>
     `;
   } else {

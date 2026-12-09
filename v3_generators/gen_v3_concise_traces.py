@@ -236,8 +236,13 @@ def norm_math_ans(s: str | None) -> str:
     if not s:
         return ""
     s = s.strip()
-    for pat in (r"\\left", r"\\right", r"\\,", r"\\!", r"\\ ", r"\$", r"\\text\{([^}]*)\}"):
+    for pat in (r"\\left", r"\\right", r"\\,", r"\\!", r"\\;", r"\\ ", r"\$", r"\\(?:text|textbf|mathrm|mathbf)\{([^}]*)\}"):
         s = re.sub(pat, r"\1" if "text" in pat else "", s)
+    s = re.sub(r"^\s*\([A-Ea-e]\)\s*", "", s)
+    if "=" in s:
+        s = s.rsplit("=", 1)[-1].strip()
+    s = s.replace("{,}", "")
+    s = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
     s = re.sub(r"\^{\s*\\circ\s*}|\\circ", "", s)
     s = re.sub(r"\s+", "", s).rstrip(".")
@@ -255,11 +260,15 @@ def _latex_to_sympy(s: str):
     t = norm_math_ans(s)
     if not t or len(t) > 96:
         return None
-    t = re.sub(r"(^|[+\-(])(\d+)\\frac\{", r"\1(\2+\\frac{", t)
+    t = re.sub(r"(^|[+\-(])(\d+)\\frac", r"\1(\2+\\frac", t)
     for _ in range(8):
-        nt = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", t)
+        nt = re.sub(
+            r"\\frac\s*(?:\{([^{}]+)\}|([0-9a-zA-Z]))\s*(?:\{([^{}]+)\}|([0-9a-zA-Z]))",
+            lambda m: f"(({m.group(1) or m.group(2)})/({m.group(3) or m.group(4)}))",
+            t,
+        )
         nt = re.sub(r"\\sqrt\[(\d+)\]\{([^{}]+)\}", r"((\2)**(1/(\1)))", nt)
-        nt = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", nt)
+        nt = re.sub(r"\\sqrt\s*(?:\{([^{}]+)\}|([0-9a-zA-Z]))", lambda m: f"sqrt({m.group(1) or m.group(2)})", nt)
         if nt == t:
             break
         t = nt

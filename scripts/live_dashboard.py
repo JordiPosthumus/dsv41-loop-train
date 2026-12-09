@@ -112,14 +112,25 @@ HTML = r"""<!DOCTYPE html>
       <div id="subtitle" class="muted">Loading live metrics...</div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <a href="http://127.0.0.1:8767/" target="_blank" class="badge" style="color:var(--c1);text-decoration:none;">Open Data-Gen Studio (:8767) ↗</a>
       <select id="run-select" onchange="selectRun(this.value)" style="background:var(--card2);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;"></select>
       <span id="live-badge" class="badge">● LIVE · 5s refresh</span>
     </div>
   </div>
 
+  <div class="card" id="ac8-pipeline-card">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
+      <strong id="ac8-stage-title">AutoLoop-V1 (AC-8) End-to-End Pipeline</strong>
+      <span id="ac8-stage-meta" class="muted">Loading pipeline stages...</span>
+    </div>
+    <div class="bar-bg" id="ac8-b20-bar-wrap" style="display:none;"><div id="ac8-b20-bar" class="bar-fill" style="width:0%"></div></div>
+    <div id="ac8-pills" class="chip-list" style="margin-top:10px;"></div>
+    <div id="ac8-ledger-wrap" style="display:none;margin-top:12px;overflow-x:auto;"></div>
+  </div>
+
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
-      <strong id="prog-label">Training Progress</strong>
+      <strong id="prog-label">Active Run Step Progress</strong>
       <span id="eta-label" class="muted">—</span>
     </div>
     <div class="bar-bg"><div id="prog-bar" class="bar-fill" style="width:0%"></div></div>
@@ -239,8 +250,8 @@ HTML = r"""<!DOCTYPE html>
   <div class="card">
     <div class="chart-head">
       <div class="chart-title">
-        <span>Ring 1 Wave 2 Trace &amp; DPO Factory (v3 · C11 / C++20 / Rust / TS / LC / Math)</span>
-        <span class="help-icon" data-help-title="Ring 1 Wave 2 Data Factory" data-help-body="Runs directly on Ring 1 (2 StarGate slots free) generating execution-verified Wilks order-statistic traces (shortest passing out of m=20) plus paired DPO rejected traces.">?</span>
+        <span id="v3-title">Parallel Wave-3 Grinder (3D build123d / Binary STL + TC-92/98 + Tight Reasoning) &amp; AC-8 Corpus</span>
+        <span class="help-icon" data-help-title="Parallel Wave-3 Grinder & AC-8 Corpus" data-help-body="Shows the certified AC-8 training corpus (1,206 SFT rows, 417 DPO pairs, StarGate Inline Audit) plus live background Wave-3 (AC-9 Seed) trace generation on Ring 1 while M3 Ultra trains AC-8.">?</span>
       </div>
       <span id="v3-meta" class="muted">—</span>
     </div>
@@ -463,11 +474,60 @@ async function refresh() {
     const d = await r.json();
     const sel = document.getElementById('run-select');
     if (sel && Array.isArray(d.available_runs)) {
-      const curVal = selectedRun || d.run_name || '';
-      const optsHtml = d.available_runs.map(rn => `<option value="${rn}" ${rn === curVal ? 'selected' : ''}>${rn}</option>`).join('');
+      const autoLabel = `★ Auto-Follow Latest (${d.run_name || 'waiting'})`;
+      const optsHtml = `<option value="" ${!selectedRun ? 'selected' : ''}>${autoLabel}</option>` +
+        d.available_runs.map(rn => `<option value="${rn}" ${selectedRun === rn ? 'selected' : ''}>${rn}</option>`).join('');
       if (sel.innerHTML !== optsHtml) sel.innerHTML = optsHtml;
     }
     document.getElementById('live-badge').textContent = '● LIVE · 5s refresh';
+
+    // Render AutoLoop-V1 (AC-8) End-to-End Pipeline Banner
+    const ac8 = d.ac8 || {};
+    const stTitle = document.getElementById('ac8-stage-title');
+    const stMeta = document.getElementById('ac8-stage-meta');
+    const b20Wrap = document.getElementById('ac8-b20-bar-wrap');
+    const b20Bar = document.getElementById('ac8-b20-bar');
+    const pillsEl = document.getElementById('ac8-pills');
+    const ledWrap = document.getElementById('ac8-ledger-wrap');
+    if (stTitle && ac8.current_phase) {
+      stTitle.innerHTML = `AutoLoop-V1 (AC-8) Pipeline · <span class="p1">${ac8.current_phase}</span>`;
+      stMeta.textContent = `B20 Stems: ${ac8.b20_done ?? 0}/${ac8.b20_total ?? 226} · Corpus: ${ac8.sft_rows ?? 1206} SFT + ${ac8.dpo_pairs ?? 417} DPO (0 13-gram overlap)`;
+      if ((ac8.b20_done ?? 0) < (ac8.b20_total ?? 226)) {
+        b20Wrap.style.display = 'block';
+        const bp = Math.min(100, ((ac8.b20_done || 0) / Math.max(1, ac8.b20_total || 226)) * 100);
+        b20Bar.style.width = bp.toFixed(1) + '%';
+      } else {
+        b20Wrap.style.display = 'none';
+      }
+      if (Array.isArray(ac8.stages)) {
+        pillsEl.innerHTML = ac8.stages.map(s => {
+          const col = s.state === 'done' ? 'var(--c3)' : (s.state === 'active' ? 'var(--c1)' : 'var(--muted)');
+          const bg = s.state === 'done' ? 'rgba(63,185,80,0.12)' : (s.state === 'active' ? 'rgba(88,166,255,0.16)' : 'var(--card2)');
+          const icon = s.state === 'done' ? '✓' : (s.state === 'active' ? '▶' : '○');
+          const click = s.run ? `onclick="selectRun('${s.run}')" style="cursor:pointer;color:${col};background:${bg};border-color:${col};"` : `style="color:${col};background:${bg};"`;
+          return `<span class="chip" ${click}><strong>${icon} ${s.label}</strong>${s.detail ? ' · ' + s.detail : ''}</span>`;
+        }).join('');
+      }
+      if (Array.isArray(ac8.ledger) && ac8.ledger.length > 0) {
+        ledWrap.style.display = 'block';
+        const rowsHtml = ac8.ledger.map(e => {
+          const m = e.metrics || {};
+          const iq = e.iq !== undefined ? Number(e.iq).toFixed(4) : '—';
+          const diq = e.delta_iq_vs_champ !== undefined ? (e.delta_iq_vs_champ >= 0 ? '+' : '') + Number(e.delta_iq_vs_champ).toFixed(4) : 'base';
+          const tps = m.c1_tps ? Number(m.c1_tps).toFixed(1) + ' tok/s' : '—';
+          const p16 = m.protocol16_rate !== undefined ? (Number(m.protocol16_rate)*100).toFixed(1) + '%' : '—';
+          const lcb = m.lcb_hard20_rate !== undefined ? (Number(m.lcb_hard20_rate)*100).toFixed(1) + '%' : '—';
+          const gpqa = m.gpqa_rate !== undefined ? (Number(m.gpqa_rate)*100).toFixed(1) + '%' : '—';
+          const verdict = e.exp === 'FINAL_VERDICT' ? `<strong class="ok">PROMOTED (${e.winner ? e.winner.exp : ''})</strong>` :
+            (e.kept_as_viable === true ? '<span class="ok">✓ Viable</span>' : (e.kept_as_viable === false ? '<span class="warn">Pruned</span>' : 'Baseline'));
+          return `<tr><td><strong>${e.exp}</strong></td><td>${iq} (${diq})</td><td>${tps}</td><td>${p16}</td><td>${lcb}</td><td>${gpqa}</td><td>${verdict}</td></tr>`;
+        }).join('');
+        ledWrap.innerHTML = `<table><thead><tr><th>Tournament Arm</th><th>Composite IQ</th><th>c=1 TPS</th><th>Protocol-16</th><th>LCB-Hard20</th><th>GPQA</th><th>Status</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
+      } else {
+        ledWrap.style.display = 'none';
+      }
+    }
+
     const steps = d.steps || [];
     const vals = d.vals || [];
     const meta = d.meta || {};
@@ -479,32 +539,33 @@ async function refresh() {
     document.getElementById('prog-bar').style.width = pct.toFixed(1) + '%';
     const dataEp = meta.sup_total ? (meta.sup_seen / meta.sup_total) : 0;
     const loraEp = meta.sup_total ? (meta.lora_sup_seen / meta.sup_total) : 0;
-    let phaseLabel = '';
-    if (freezeSteps > 0 && curStep < freezeSteps) {
+    let phaseLabel = meta.is_dpo ? 'Turn-Balanced DPO (--turn-norm-dsml)' : `Epoch ${dataEp.toFixed(2)}`;
+    if (!meta.is_dpo && freezeSteps > 0 && curStep < freezeSteps) {
       phaseLabel = `Phase A (Loop Gates Only, LoRAs Frozen ${curStep}/${freezeSteps}) · Pass ${dataEp.toFixed(2)}`;
-    } else if (freezeSteps > 0) {
+    } else if (!meta.is_dpo && freezeSteps > 0) {
       phaseLabel = `Phase B · Epoch ${dataEp.toFixed(2)} (LoRA Ep ${loraEp.toFixed(2)})`;
-    } else {
-      phaseLabel = `Epoch ${dataEp.toFixed(2)}`;
     }
     document.getElementById('prog-label').textContent =
-      `${phaseLabel} · Step ${curStep} / ${totalSteps} (${pct.toFixed(1)}%)`;
+      `[${d.run_name || '—'}] ${phaseLabel} · Step ${curStep} / ${totalSteps} (${pct.toFixed(1)}%)`;
 
     const recent = steps.slice(Math.max(0, steps.length - 30));
     const avgS = recent.length ? recent.reduce((a, b) => a + b.t, 0) / recent.length : 45;
+    const remMin = Math.max(0, (totalSteps - curStep) * avgS / 60);
     const next100 = Math.ceil((curStep + 1) / 100) * 100;
     const etaNext = Math.max(0, (next100 - curStep) * avgS / 60);
     const eta300 = Math.max(0, (300 - curStep) * avgS / 3600);
     const eta600 = Math.max(0, (totalSteps - curStep) * avgS / 3600);
-    document.getElementById('eta-label').textContent =
-      `Avg ${avgS.toFixed(1)}s/step · @${next100} in ${etaNext.toFixed(0)}m` +
-      (curStep < 300 ? ` · @300 in ${eta300.toFixed(1)}h` : '') +
-      ` · @${totalSteps} in ${eta600.toFixed(1)}h`;
+    document.getElementById('eta-label').textContent = totalSteps <= 150
+      ? `Avg ${avgS.toFixed(1)}s/step · Stage ETA ${remMin.toFixed(1)}m (@${totalSteps})`
+      : (`Avg ${avgS.toFixed(1)}s/step · @${next100} in ${etaNext.toFixed(0)}m` +
+         (curStep < 300 ? ` · @300 in ${eta300.toFixed(1)}h` : '') +
+         ` · @${totalSteps} in ${eta600.toFixed(1)}h`);
 
+    const coreSpan = meta.core_span || '24–35';
     const codaArr = meta.coda_adapted || [];
-    const codaDesc = codaArr.length === 2
-      ? `Core L24–35 + Coda L36–37 (L38–39 FROZEN) · T=1..${meta.max_passes || 4} · ${meta.sup_total || '?'} sup + ${meta.ret_total || '?'} ret · Lossless MXFP4/MXFP8`
-      : `Core L24–35 + Coda L36–39 · Lossless MXFP4/MXFP8`;
+    const codaDesc = codaArr.length === 2 || meta.is_dpo
+      ? `Core L${coreSpan} + Coda L36–37 (L38–39 FROZEN) · r=64 / entry=128 · T=1..${meta.max_passes || 2} · Lossless MXFP4/MXFP8`
+      : `Core L${coreSpan} + Coda L36–39 · Lossless MXFP4/MXFP8`;
     document.getElementById('subtitle').textContent = `Updated ${d.now} · ${codaDesc}`;
 
     const probes = vals.filter(v => v.nll_by_T && v.nll_by_T['2'] !== undefined);
@@ -787,21 +848,21 @@ async function refresh() {
     }
 
     const v3 = d.v3 || {};
-    const inflight = v3.in_flight || {};
+    const inflight = v3.active_lanes || v3.in_flight || {};
     const inflightKeys = Object.keys(inflight);
-    const r1Conc = v3.concurrency ?? 14;
     document.getElementById('v3-meta').innerHTML =
-      `Ring 1 (:18091) · conc=${r1Conc}/16 (2 StarGate slots free) · m=${v3.m_target ?? 20} · <a href="http://127.0.0.1:8767/" target="_blank">Open Data-Gen Studio ↗</a>`;
+      `${v3.policy || 'Wave-3 Idle-Spark Grinder'} · Updated ${v3.updated_at || d.now} · <a href="http://127.0.0.1:8767/" target="_blank">Open Data-Gen Studio (:8767) ↗</a>`;
     document.getElementById('v3-kpis').innerHTML = `
-      <div class="card"><div class="k">Kept Wilks Traces</div><div class="v ok">${v3.kept_total ?? 0} / ${v3.target_kept ?? 500}</div><div class="sub">LC: ${v3.lc_kept ?? 0} · Math: ${v3.math_kept ?? 0} · C11/Multi: ${v3.multilang_kept ?? 0}</div></div>
-      <div class="card"><div class="k">Paired DPO Rows</div><div class="v p2">${v3.dpo_total ?? 0}</div><div class="sub">Same-prompt shortest-pass vs longest-pass</div></div>
-      <div class="card"><div class="k">Stock Thinking Retention</div><div class="v p1">${v3.ret_total ?? 0} / ${v3.thinking_ret_target ?? 142}</div><div class="sub">Anchors KL &amp; preserves Stock voice</div></div>
-      <div class="card"><div class="k">Active Tasks In-Flight</div><div class="v">${inflightKeys.length}</div><div class="sub">Direct Ring 1 · ${r1Conc}/16 slots · 2 StarGate free</div></div>
+      <div class="card"><div class="k">AC-8 Certified SFT Corpus</div><div class="v ok">${v3.ac8_sft_rows ?? 1206}</div><div class="sub">0 13-gram overlap across 7 suites · 48 Golden-Val</div></div>
+      <div class="card"><div class="k">AC-8 BrevCal + SPR DPO</div><div class="v p2">${v3.ac8_dpo_pairs ?? 417}</div><div class="sub">${v3.ac8_mt_dpo ?? 199} multi-turn &lt;|DSML|&gt; · StarGate inline-audited</div></div>
+      <div class="card"><div class="k">Wave-3 (AC-9 Seed) Banked</div><div class="v p1">${v3.w3_winners ?? 0} / 48</div><div class="sub">3D build123d &amp; STL + TC-92/98 + Tight (${v3.w3_dpo ?? 0} DPO)</div></div>
+      <div class="card"><div class="k">Wave-3 Lanes In-Flight</div><div class="v">${inflightKeys.length}</div><div class="sub">R1: ${(v3.inflight_by_ring||{})['18091'] ?? 0} · R2: ${(v3.inflight_by_ring||{})['18092'] ?? 0} (auto-yields on drain)</div></div>
     `;
     document.getElementById('v3-inflight').innerHTML = inflightKeys.map(k => {
       const it = inflight[k];
+      const tid = (it.task_id || k).replace('w3_','');
       const best = (it.valid_toks && it.valid_toks.length) ? ` · min ${Math.min(...it.valid_toks)}t` : '';
-      return `<span class="chip"><strong>${k.replace('v3_','')}</strong> · ${it.m}/${it.m_target} pass (${it.rollouts} runs${best})</span>`;
+      return `<span class="chip"><strong>[${k}] ${tid}</strong> · ${it.m}/${it.m_target} pass (${it.rollouts_done ?? it.rollouts ?? 0} runs${best})</span>`;
     }).join('');
   } catch (e) {
     document.getElementById('live-badge').textContent = '● RECONNECTING...';
@@ -838,34 +899,120 @@ def _count_lines(p: Path) -> int:
     return sum(1 for line in p.open() if line.strip()) if p.is_file() else 0
 
 
+def _read_ac8_pipeline() -> dict:
+    ac8_manifest_p = _REPO_ROOT / "loopdata_v4_ac8" / "manifest_ac8.json"
+    b20_total = 226
+    sft_rows = 1206
+    dpo_pairs = 417
+    if ac8_manifest_p.is_file():
+        try:
+            mf = json.loads(ac8_manifest_p.read_text())
+            b20_total = int(mf.get("uncached_v4ac8_sequences", 226))
+            sft_rows = int(mf.get("total_sft_rows", 1206))
+            dpo_pairs = int(mf.get("total_dpo_pairs", 417))
+        except Exception:
+            pass
+    b20_dir = _REPO_ROOT / "entries_v4ac8"
+    b20_done = sum(1 for p in b20_dir.iterdir() if p.is_dir()) if b20_dir.is_dir() else 0
+
+    def _run_prog(rname: str, target_steps: int) -> tuple[str, str]:
+        lp = RUNS_DIR / rname / "log.jsonl"
+        if not lp.is_file():
+            return ("pending", f"0/{target_steps}")
+        last_step = 0
+        for ln in lp.read_text().splitlines():
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+                if ev.get("event") == "step":
+                    last_step = max(last_step, int(ev.get("step", 0)))
+            except Exception:
+                pass
+        if last_step >= target_steps:
+            return ("done", f"{last_step}/{target_steps}")
+        return ("active", f"{last_step}/{target_steps}")
+
+    def _mtp_prog(tag: str) -> tuple[str, str]:
+        sp = _REPO_ROOT / "exports" / f"mtp_chordal_ac8_{tag}_t2" / "summary.json"
+        if sp.is_file():
+            return ("done", "FP8 folded")
+        return ("pending", "")
+
+    b20_state = "done" if b20_done >= b20_total else ("active" if b20_done > 0 else "pending")
+    stages = [{"label": "B20 Stems", "state": b20_state, "detail": f"{b20_done}/{b20_total}", "run": ""}]
+    specs = [
+        ("12L SFT", "v4_ac8_12l_l24_35_tbgae_sft", 54),
+        ("12L DPO", "v4_ac8_12l_l24_35_tbgae_dpo", 54),
+        ("12L MTP", "@mtp:12l_l24_35_tbgae", 0),
+        ("8L SFT", "v4_ac8_8l_l28_35_sft", 36),
+        ("8L DPO", "v4_ac8_8l_l28_35_dpo", 36),
+        ("8L MTP", "@mtp:8l_l28_35", 0),
+        ("6L SFT", "v4_ac8_6l_l30_35_sft", 36),
+        ("6L DPO", "v4_ac8_6l_l30_35_dpo", 36),
+        ("6L MTP", "@mtp:6l_l30_35", 0),
+    ]
+    for lbl, rname, tgt in specs:
+        if rname.startswith("@mtp:"):
+            st, det = _mtp_prog(rname.split(":", 1)[1])
+            stages.append({"label": lbl, "state": st, "detail": det, "run": ""})
+        else:
+            st, det = _run_prog(rname, tgt)
+            stages.append({"label": lbl, "state": st, "detail": det, "run": rname if st != "pending" else ""})
+
+    ledger = []
+    led_p = RUNS_DIR / "autoloop_v1_ledger.jsonl"
+    if led_p.is_file():
+        for ln in led_p.read_text().splitlines():
+            if ln.strip():
+                try:
+                    ledger.append(json.loads(ln))
+                except Exception:
+                    pass
+    has_final = any(x.get("exp") == "FINAL_VERDICT" for x in ledger)
+    tourn_state = "done" if has_final else ("active" if ledger else "pending")
+    stages.append({"label": "Ring-2 c82 Tournament", "state": tourn_state, "detail": f"{len(ledger)} arms" if ledger else "", "run": ""})
+
+    active_stage = next((s["label"] + (f" ({s['detail']})" if s["detail"] else "") for s in stages if s["state"] == "active"), None)
+    if not active_stage:
+        active_stage = "Complete!" if tourn_state == "done" else "Initializing..."
+
+    return {
+        "current_phase": active_stage,
+        "b20_done": b20_done,
+        "b20_total": b20_total,
+        "sft_rows": sft_rows,
+        "dpo_pairs": dpo_pairs,
+        "stages": stages,
+        "ledger": ledger,
+    }
+
+
 def _read_v3() -> dict:
     out: dict = {}
-    if V3_STATUS.is_file():
+    w3_dir = _REPO_ROOT / "v4_wave3_ac9_seed_traces"
+    w3_status = w3_dir / "live_status.json"
+    if w3_status.is_file():
+        try:
+            out = json.loads(w3_status.read_text())
+        except Exception:
+            out = {}
+    elif V3_STATUS.is_file():
         try:
             out = json.loads(V3_STATUS.read_text())
         except Exception:
             out = {}
-    src_counts: Counter[str] = Counter()
-    kept_total = 0
-    if V3_KEPT.is_file():
-        for line in V3_KEPT.read_text().splitlines():
-            if not line.strip():
-                continue
-            kept_total += 1
-            try:
-                src = json.loads(line).get("source") or ""
-                src_counts[src] += 1
-            except Exception:
-                pass
-    out["kept_total"] = kept_total
-    out["lc_kept"] = sum(v for k, v in src_counts.items() if "leetcode" in k)
-    out["math_kept"] = sum(v for k, v in src_counts.items() if "math" in k and "gamedev" not in k)
-    out["multilang_kept"] = sum(
-        v for k, v in src_counts.items()
-        if any(tag in k for tag in ("c11", "cpp20", "rust", "ts_", "gamedev"))
-    )
-    out["dpo_total"] = _count_lines(V3_DPO)
-    out["ret_total"] = _count_lines(V3_RET)
+    ac8_manifest_p = _REPO_ROOT / "loopdata_v4_ac8" / "manifest_ac8.json"
+    if ac8_manifest_p.is_file():
+        try:
+            mf = json.loads(ac8_manifest_p.read_text())
+            out["ac8_sft_rows"] = int(mf.get("total_sft_rows", 1206))
+            out["ac8_dpo_pairs"] = int(mf.get("total_dpo_pairs", 417))
+            out["ac8_mt_dpo"] = int(mf.get("multiturn_dpo_pairs", 199))
+        except Exception:
+            pass
+    out["w3_winners"] = out.get("completed_winners", _count_lines(w3_dir / "w3_sft_winners.jsonl"))
+    out["w3_dpo"] = out.get("dpo_pairs", _count_lines(w3_dir / "w3_dpo_pairs.jsonl"))
     return out
 
 
@@ -883,12 +1030,19 @@ def read_status(requested_run: str | None = None) -> dict:
         "ret_seen": 0,
         "lora_sup_seen": 0,
         "coda_adapted": [],
+        "core_span": "24–35",
         "max_passes": 4,
         "lam_stop": 0.0,
         "val_every": 50,
         "probe_val_every": 25,
     }
     if log_path and log_path.is_file():
+        if "8l_l28_35" in run_name:
+            meta["core_span"] = "28–35 (8L)"
+        elif "6l_l30_35" in run_name:
+            meta["core_span"] = "30–35 (6L)"
+        elif "12l_l24_35" in run_name:
+            meta["core_span"] = "24–35 (12L)"
         run_json = log_path.parent / "run.json"
         if run_json.is_file():
             try:
@@ -896,6 +1050,8 @@ def read_status(requested_run: str | None = None) -> dict:
                 cfg = rj.get("cfg") or {}
                 args_m = rj.get("args") or {}
                 rows_m = rj.get("rows") or {}
+                if args_m.get("core"):
+                    meta["core_span"] = str(args_m["core"]).replace("-", "–")
                 meta["total_steps"] = int(cfg.get("steps", args_m.get("steps", 600)))
                 meta["freeze_lora_steps"] = int(cfg.get("freeze_lora_steps", 0))
                 meta["max_passes"] = int(cfg.get("max_train_passes", 4))
@@ -989,6 +1145,7 @@ def read_status(requested_run: str | None = None) -> dict:
         "steps": steps,
         "vals": vals,
         "v3": _read_v3(),
+        "ac8": _read_ac8_pipeline(),
     }
 
 

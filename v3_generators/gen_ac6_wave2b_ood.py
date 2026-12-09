@@ -3110,7 +3110,7 @@ async def run_wave2b(
                     sft_rec["tools"] = OPENAI_TOOLS
 
                 w_tok = winner["completion_tokens"]
-                clean_fails = [x for x in fails if x["completion_tokens"] >= int(1.15 * w_tok) and not str(x.get("reason", "")).startswith(("finish_reason_", "max_turns"))]
+                clean_fails = [x for x in fails if x["completion_tokens"] >= int(1.15 * w_tok) and not str(x.get("reason", "")).startswith(("finish_reason_", "max_turns", "rep8_"))]
                 bloated_passes = [x for x in passes if x["completion_tokens"] >= int(1.65 * w_tok)]
                 dpo_rec = None
                 if bucket == "w2b_longrepo":

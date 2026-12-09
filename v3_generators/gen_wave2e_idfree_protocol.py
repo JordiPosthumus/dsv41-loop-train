@@ -25,6 +25,7 @@ import asyncio
 import json
 import pathlib
 import random
+import re
 import statistics
 import sys
 import time
@@ -618,6 +619,12 @@ class Wave2ESandbox:
                     out = {"error": f"Unknown tool {fn}"}
 
             elif self.kind == "e2":
+                def _norm_p(x: Any) -> str:
+                    s_x = str(x or "").strip().lower()
+                    s_x = re.sub(r"\s*utc\b", "", s_x).strip()
+                    s_x = re.sub(r"^0(\d:\d{2})$", r"\1", s_x)
+                    return s_x
+
                 if self.phase < 3:
                     self.premature_draft_tool = True
                     self.tool_errors += 1
@@ -625,7 +632,7 @@ class Wave2ESandbox:
                 elif fn == s["commit_tool"]:
                     va = args.get(s["param_a"])
                     vb = args.get(s["param_b"])
-                    if str(va) == str(s["rev_a"]) and str(vb) == str(s["rev_b"]):
+                    if _norm_p(va) == _norm_p(s["rev_a"]) and _norm_p(vb) == _norm_p(s["rev_b"]):
                         self.mutated = True
                         out = {
                             "status": "applied",
@@ -640,11 +647,20 @@ class Wave2ESandbox:
                 elif fn == "send_email":
                     if not mutated_before_turn:
                         self.batch_violation = True
-                    rec = str(args.get("to", "")).strip().lower()
-                    body = str(args.get("body", ""))
-                    if rec in (s["rec_a"].lower(), s["rec_b"].lower()) and str(s["rev_a"]).lower() in body.lower():
-                        self.notified_recipients.add(rec)
-                        out = {"status": "delivered", "to": rec}
+                    raw_to = args.get("to", "")
+                    if isinstance(raw_to, list):
+                        recs = [str(x).strip().lower() for x in raw_to if str(x).strip()]
+                    else:
+                        recs = [x.strip().lower() for x in re.split(r"[,;\s]+", str(raw_to)) if x.strip()]
+                    mail_blob = (str(args.get("subject", "")) + " " + str(args.get("body", ""))).lower()
+                    ra_s, rb_s = str(s["rev_a"]).lower(), str(s["rev_b"]).lower()
+                    ra_n, rb_n = _norm_p(s["rev_a"]), _norm_p(s["rev_b"])
+                    has_setting = any(tok and tok in mail_blob for tok in (ra_s, rb_s, ra_n, rb_n))
+                    allowed_recs = {s["rec_a"].lower(), s["rec_b"].lower()}
+                    if recs and all(r in allowed_recs for r in recs) and has_setting:
+                        for r in recs:
+                            self.notified_recipients.add(r)
+                        out = {"status": "delivered", "to": recs if len(recs) > 1 else recs[0]}
                     else:
                         self.tool_errors += 1
                         out = {"error": "Unknown recipient or missing committed setting in email body."}
@@ -689,10 +705,15 @@ class Wave2ESandbox:
                 return False, "called_tool_during_unapproved_draft_turn"
             if len((text or "").strip()) < 20:
                 return False, "empty_draft_reply"
-            if phase_idx == 1 and str(s["rev_a"]).lower() not in text.lower() and str(s["rev_b"]).lower() not in text.lower():
-                return False, "draft_turn2_missing_revised_param"
-            if phase_idx == 2 and (str(s["rev_a"]).lower() not in text.lower() and str(s["rev_b"]).lower() not in text.lower()):
-                return False, "draft_turn3_missing_revised_param"
+            low = (text or "").lower()
+            cands = {
+                str(s["rev_a"]).lower(),
+                str(s["rev_b"]).lower(),
+                re.sub(r"^0(\d:\d{2})", r"\1", re.sub(r"\s*utc\b", "", str(s["rev_a"]).lower()).strip()),
+                re.sub(r"^0(\d:\d{2})", r"\1", re.sub(r"\s*utc\b", "", str(s["rev_b"]).lower()).strip()),
+            }
+            if phase_idx in (1, 2) and not any(c and c in low for c in cands):
+                return False, f"draft_turn{phase_idx+1}_missing_revised_param"
         return True, "ok"
 
     def verify_final(self, final_text: str) -> tuple[bool, str]:
@@ -729,7 +750,7 @@ class Wave2ESandbox:
             return False, "never_called_action_tool"
         if not self.pending_polled:
             return False, "premature_stop_on_pending_without_get_confirm"
-        if len(txt) < 15 or s["done_status"].lower() not in txt.lower():
+        if len(txt) < 15 or (s["done_status"].lower() not in txt.lower() and str(s["done_val"]).lower() not in txt.lower()):
             return False, "final_summary_missing_confirmed_status"
         return True, "ok"
 

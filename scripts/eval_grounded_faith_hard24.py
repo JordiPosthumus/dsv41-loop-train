@@ -593,23 +593,31 @@ HARD24_ITEMS: list[dict[str, Any]] = [
 
 def _extract_json(raw_text: str) -> dict[str, Any] | None:
     txt = (raw_text or "").strip()
-    if txt.startswith("```"):
-        txt = re.sub(r"^```(?:json)?\s*", "", txt)
-        txt = re.sub(r"\s*```$", "", txt)
+    # 1. Prefer fenced ```json ... ``` blocks anywhere in the response
+    for m_fence in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", txt, re.DOTALL | re.IGNORECASE):
+        try:
+            obj = json.loads(m_fence.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    # 2. Direct JSON string
     try:
         obj = json.loads(txt)
         if isinstance(obj, dict):
             return obj
     except Exception:
         pass
-    m = re.search(r"\{.*\}", txt, re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            return None
+    # 3. Balanced brace scan across response (handles surrounding prose containing braces)
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(txt):
+        if ch == "{":
+            try:
+                obj, _ = dec.raw_decode(txt[i:])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
     return None
 
 

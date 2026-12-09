@@ -68,6 +68,66 @@ class HumanFirstSlotPool:
         self._ext_ticks: dict[int, int] = {p: 0 for p in ports}
         self._preempted_until: dict[int, float] = {p: 0.0 for p in ports}
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._stargate_sock: str | None = self._discover_stargate_socket()
+        if self._stargate_sock:
+            print(f"[HumanFirstSlotPool] Connected to StarGate UNIX control socket ({self._stargate_sock}) for 0-false-positive human yield.", flush=True)
+
+    @staticmethod
+    def _discover_stargate_socket() -> str | None:
+        env_sock = os.environ.get("STARGATE_CONTROL_SOCK", "").strip()
+        if env_sock and pathlib.Path(env_sock).exists():
+            return env_sock
+        cfg_mjs = pathlib.Path.home() / "DSG" / "ds4-gateway" / "config.mjs"
+        if not cfg_mjs.is_file():
+            return None
+        try:
+            proc = subprocess.run(
+                [
+                    "node",
+                    "-e",
+                    f"import({json.dumps(str(cfg_mjs))}).then(m=>console.log(m.loadConfig().config.control_socket||''))",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            sp = (proc.stdout or "").strip()
+            if sp and pathlib.Path(sp).exists():
+                return sp
+        except Exception:
+            pass
+        return None
+
+    def _probe_stargate_ext(self) -> dict[int, tuple[bool, int]] | None:
+        if not self._stargate_sock:
+            return None
+        import socket as _sock
+
+        try:
+            with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                s.settimeout(1.0)
+                s.connect(self._stargate_sock)
+                s.sendall(b"GET /workers HTTP/1.0\r\nHost: localhost\r\nx-dsg-control-channel: loop_datagen\r\n\r\n")
+                chunks: list[bytes] = []
+                while True:
+                    b = s.recv(16384)
+                    if not b:
+                        break
+                    chunks.append(b)
+            raw = b"".join(chunks).decode("utf-8", errors="replace")
+            body = raw.split("\r\n\r\n", 1)[-1]
+            reg = json.loads(body)
+            id_to_port = {"ds41f-ring": 18091, "ds41f-ring2": 18092}
+            out: dict[int, tuple[bool, int]] = {}
+            for w in reg.get("workers") or []:
+                wid = str(w.get("id") or "")
+                if wid in id_to_port:
+                    ok = bool(w.get("healthy", True)) and not bool(w.get("drained", False))
+                    ext = int(w.get("active") or 0) + int(w.get("queued") or 0)
+                    out[id_to_port[wid]] = (ok, ext)
+            return out if out else None
+        except Exception:
+            return None
 
     def _probe_ring(self, port: int) -> tuple[bool, int]:
         import urllib.request
@@ -92,22 +152,43 @@ class HumanFirstSlotPool:
         while True:
             await asyncio.sleep(0.35)
             now = time.monotonic()
+            sg = await asyncio.to_thread(self._probe_stargate_ext)
+            if sg is not None:
+                for p in self.ports:
+                    if p not in sg:
+                        continue
+                    ok, ext = sg[p]
+                    self.external_est[p] = ext
+                    if not ok or ext >= 1:
+                        self._preempted_until[p] = now + 2.5
+                        to_cancel = [t for t in self._active_tasks[p] if not t.done() and t not in self._preempted_tasks]
+                        if to_cancel:
+                            self.preemptions[p] += len(to_cancel)
+                            for t in to_cancel:
+                                self._preempted_tasks.add(t)
+                                t.cancel()
+                            print(
+                                f"[human-yield] Real StarGate traffic on :{p} (stargate_ext={ext}, ok={ok}, ours={self.inflight[p]}) "
+                                f"-> instantly aborted {len(to_cancel)} SSE streams & yielded ring!",
+                                flush=True,
+                            )
+                continue
+
             for p in self.ports:
-                self._recent_end_ts[p] = [ts for ts in self._recent_end_ts[p] if (now - ts) < 0.95]
+                self._recent_end_ts[p] = [ts for ts in self._recent_end_ts[p] if (now - ts) < 2.5]
                 ok, active = await asyncio.to_thread(self._probe_ring, p)
                 if not ok:
                     continue
                 raw_ext = max(0, active - self.inflight[p])
                 self.external_est[p] = raw_ext
                 grace = len(self._recent_end_ts[p])
-                sure_ext = (active > self.slots_per_ring) or (active > self.inflight[p] + grace)
+                sure_ext = (active > self.slots_per_ring + grace) or (active > self.inflight[p] + grace)
                 if sure_ext:
                     self._ext_ticks[p] += 1
                 else:
                     self._ext_ticks[p] = 0
-                # Instant single-tick trigger if active exceeds our hard semaphore cap, or 2 consecutive ticks (~0.7s) during partial ramp
-                if (active > self.slots_per_ring) or (self._ext_ticks[p] >= 2):
-                    self._preempted_until[p] = now + 2.5
+                if (active > self.slots_per_ring + grace and self._ext_ticks[p] >= 2) or (self._ext_ticks[p] >= 3):
+                    self._preempted_until[p] = now + 3.0
                     to_cancel = [t for t in self._active_tasks[p] if not t.done() and t not in self._preempted_tasks]
                     if to_cancel:
                         self.preemptions[p] += len(to_cancel)
@@ -116,9 +197,84 @@ class HumanFirstSlotPool:
                             t.cancel()
                         print(
                             f"[human-yield] StarGate request detected on :{p} (active={active}, ours={self.inflight[p]}) "
-                            f"-> instantly aborted {len(to_cancel)} in-flight turns & yielded ring!",
+                            f"-> instantly aborted {len(to_cancel)} SSE streams & yielded ring!",
                             flush=True,
                         )
+
+    @staticmethod
+    async def _stream_chat_to_dict(client: httpx.AsyncClient, url: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Stream via SSE (`stream=True`) so task cancellation drops the TCP socket within <50ms (zero vLLM ghost requests!),
+        while reassembling the exact non-streaming OpenAI ChatCompletion dict expected by all generators."""
+        spayload = dict(payload)
+        spayload["stream"] = True
+        spayload["stream_options"] = {"include_usage": True}
+        content_parts: list[str] = []
+        rc_parts: list[str] = []
+        tc_map: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+
+        async with client.stream("POST", url, json=spayload, timeout=600.0) as resp:
+            if resp.status_code != 200:
+                return None
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_s = line[5:].strip()
+                if data_s == "[DONE]":
+                    break
+                chunk = json.loads(data_s)
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                c0 = choices[0]
+                if c0.get("finish_reason"):
+                    finish_reason = c0["finish_reason"]
+                delta = c0.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                rc_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                if rc_chunk:
+                    rc_parts.append(rc_chunk)
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    ent = tc_map.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        ent["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        ent["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        ent["function"]["arguments"] += fn["arguments"]
+
+        content_str = "".join(content_parts)
+        rc_str = "".join(rc_parts)
+        msg: dict[str, Any] = {"role": "assistant", "content": content_str}
+        if rc_str:
+            msg["reasoning_content"] = rc_str
+        if tc_map:
+            msg["tool_calls"] = [tc_map[k] for k in sorted(tc_map)]
+        if not usage:
+            est_toks = max(1, int((len(content_str) + len(rc_str)) / 3.6))
+            usage = {"completion_tokens": est_toks, "total_tokens": est_toks}
+        return {
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason or "stop"}],
+            "usage": usage,
+        }
+
+    def _probe_port_ext(self, port: int, now: float) -> tuple[bool, int]:
+        sg = self._probe_stargate_ext()
+        if sg is not None and port in sg:
+            return sg[port]
+        ok, active = self._probe_ring(port)
+        grace = len([ts for ts in self._recent_end_ts[port] if (now - ts) < 2.5])
+        return ok, max(0, active - self.inflight[port] - grace)
 
     async def post_chat(self, client: httpx.AsyncClient, payload: dict[str, Any], preferred_port: int) -> dict[str, Any] | None:
         self._ensure_watchdog()
@@ -129,8 +285,7 @@ class HumanFirstSlotPool:
             for p in order:
                 if now < self._preempted_until[p]:
                     continue
-                ok, active = await asyncio.to_thread(self._probe_ring, p)
-                ext = max(0, active - self.inflight[p])
+                ok, ext = await asyncio.to_thread(self._probe_port_ext, p, now)
                 self.external_est[p] = ext
                 allowed = 0 if ext >= 1 else self.slots_per_ring
                 if ok and self.inflight[p] < allowed:
@@ -141,26 +296,23 @@ class HumanFirstSlotPool:
                 continue
 
             async with self.sems[chosen]:
-                if time.monotonic() < self._preempted_until[chosen]:
+                now2 = time.monotonic()
+                if now2 < self._preempted_until[chosen]:
                     await asyncio.sleep(1.0)
                     continue
-                ok2, active2 = await asyncio.to_thread(self._probe_ring, chosen)
-                ext2 = max(0, active2 - self.inflight[chosen])
+                ok2, ext2 = await asyncio.to_thread(self._probe_port_ext, chosen, now2)
                 self.external_est[chosen] = ext2
                 if not ok2 or ext2 >= 1 or self.inflight[chosen] >= self.slots_per_ring:
                     await asyncio.sleep(1.0)
                     continue
                 self.inflight[chosen] += 1
-                req_task: asyncio.Task[httpx.Response] = asyncio.create_task(
-                    client.post(f"http://127.0.0.1:{chosen}/v1/chat/completions", json=payload, timeout=600.0)
+                req_task: asyncio.Task[dict[str, Any] | None] = asyncio.create_task(
+                    self._stream_chat_to_dict(client, f"http://127.0.0.1:{chosen}/v1/chat/completions", payload)
                 )
                 self._active_tasks[chosen].add(req_task)
                 was_preempted = False
                 try:
-                    r = await req_task
-                    if r.status_code != 200:
-                        return None
-                    return r.json()
+                    return await req_task
                 except asyncio.CancelledError:
                     caller = asyncio.current_task()
                     if req_task in self._preempted_tasks and (caller is None or not caller.cancelled()):
@@ -175,7 +327,7 @@ class HumanFirstSlotPool:
                     self.inflight[chosen] -= 1
                     self._recent_end_ts[chosen].append(time.monotonic())
                 if was_preempted:
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.35)
                     continue
 
 
@@ -189,7 +341,7 @@ G1_SPECS: list[dict[str, Any]] = [
         "fn": "build_zero_subtree_weights",
         "prompt": (
             "Write a Python function `build_zero_subtree_weights(n: int, edges: list[tuple[int, int]], k: int) -> list[int] | None` "
-            "for a tree on vertices `0..n-1` rooted at `0`. Assign each vertex `u` a non-zero integer weight `w[u]` with `1 <= abs(w[u]) <= k` "
+            "for a tree on vertices `0..n-1` (`1 <= n <= 2000`, `1 <= k <= 2000`) rooted at `0`. Assign each vertex `u` a non-zero integer weight `w[u]` with `1 <= abs(w[u]) <= k` "
             "such that:\n"
             "1. The total sum of weights of the entire tree (`sum(w)`) equals `0`, AND\n"
             "2. For every vertex `u`, the subtree sum `S(u)` satisfies `abs(S(u)) <= 1`.\n"
@@ -1140,15 +1292,19 @@ class G3Sandbox:
         return True, "ok"
 
 
-def extract_python_code(text: str) -> str | None:
-    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    if blocks:
-        return blocks[-1]
-    return None
+def extract_python_code(text: str, fn_name: str | None = None) -> str | None:
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if not blocks:
+        return None
+    if fn_name:
+        for b in reversed(blocks):
+            if f"def {fn_name}" in b:
+                return b
+    return blocks[-1]
 
 
 def verify_g1_code(spec: dict[str, Any], content: str) -> tuple[bool, str]:
-    code = extract_python_code(content)
+    code = extract_python_code(content, spec["fn"])
     if not code or spec["fn"] not in code:
         return False, "missing_python_function"
     harness = code + "\n\n" + spec["test_code"]
@@ -1164,13 +1320,50 @@ def verify_g1_code(spec: dict[str, Any], content: str) -> tuple[bool, str]:
 
 def verify_g2_math(spec: dict[str, Any], content: str) -> tuple[bool, str]:
     txt = (content or "").strip()
-    m = re.findall(r"ANSWER\s*:\s*([+-]?\d+)", txt, flags=re.IGNORECASE)
-    if not m:
-        m = re.findall(r"\\boxed\{\s*([+-]?\d+)\s*\}", txt)
-    if not m:
+    cand: str | None = None
+    idx = txt.rfind("\\boxed{")
+    ans_matches = list(re.finditer(r"(?im)^\s*(?:FINAL\s+ANSWER|ANSWER)\s*:\s*(.+)$", txt))
+    ans_pos = ans_matches[-1].start() if ans_matches else -1
+    if idx != -1 and idx >= ans_pos:
+        i = idx + len("\\boxed{")
+        depth = 1
+        buf: list[str] = []
+        while i < len(txt) and depth > 0:
+            ch = txt[i]
+            if ch == "{":
+                depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth -= 1
+                if depth > 0:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+            i += 1
+        if depth == 0:
+            cand = "".join(buf).strip()
+    elif ans_matches:
+        cand = ans_matches[-1].group(1).strip()
+    if not cand:
+        m_fb = re.findall(r"ANSWER\s*:\s*([^\n]+)", txt, flags=re.IGNORECASE)
+        cand = m_fb[-1].strip() if m_fb else None
+    if not cand:
         return False, "missing_answer_tag"
-    got = m[-1].strip().lstrip("+")
-    if got == spec["answer"]:
+    # Clean TeX/Markdown wrappers, `lhs = rhs`, thousands commas, `\ ` spaces
+    if "\\boxed{" in cand:
+        m_in = re.search(r"\\boxed\{([^{}]+)\}", cand)
+        if m_in:
+            cand = m_in.group(1)
+    if "=" in cand:
+        cand = cand.rsplit("=", 1)[-1]
+    cand = cand.replace("{,}", "").replace(",", "")
+    cand = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}", r"\1", cand)
+    cand = re.sub(r"\\[,;:! ]|[~$*`{}]", "", cand).strip()
+    m_num = re.search(r"[+-]?\d+(?:/\d+)?", cand)
+    if not m_num:
+        return False, f"unparseable_answer:{cand[:32]}"
+    got = m_num.group(0).lstrip("+")
+    if got == str(spec["answer"]).lstrip("+"):
         return True, "ok"
     return False, f"wrong_answer:{got}_vs_{spec['answer']}"
 
@@ -1235,7 +1428,7 @@ async def run_rollout(
             "messages": msgs,
             "temperature": temp,
             "top_p": 0.95,
-            "max_tokens": 8192,
+            "max_tokens": 26624,
             "reasoning_effort": "high",
             "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
         }
@@ -1243,8 +1436,7 @@ async def run_rollout(
         if not resp:
             return None
         ch = (resp.get("choices") or [{}])[0]
-        if ch.get("finish_reason") == "length":
-            return None
+        finish_rsn = str(ch.get("finish_reason") or "")
         comp_tok = int((resp.get("usage") or {}).get("completion_tokens") or 0)
         msg = ch.get("message") or {}
         content = str(msg.get("content") or "")
@@ -1253,6 +1445,20 @@ async def run_rollout(
             return None
         if PRIVATE_RE.search(content + "\n" + rc) or (word_13grams(content + "\n" + rc) & bench_13):
             return None
+        if finish_rsn == "length":
+            return {
+                "ok": False,
+                "reason": "spiral_cap_fail",
+                "system": NEUTRAL_SYS,
+                "prompt": sp["prompt"],
+                "content": content,
+                "reasoning_content": rc,
+                "messages": msgs + [{"role": "assistant", "content": content, "reasoning_content": rc}],
+                "tools": None,
+                "completion_tokens": comp_tok,
+                "turns": 1,
+                "tool_errors": 0,
+            }
         ok, reason = verify_g1_code(sp, content) if k == "g1" else verify_g2_math(sp, content)
         return {
             "ok": ok,

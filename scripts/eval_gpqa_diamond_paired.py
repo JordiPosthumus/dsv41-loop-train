@@ -48,9 +48,11 @@ QUERY_TEMPLATE = (
 )
 
 ANS_PATTERNS = [
-    re.compile(r"(?i)Answer\s*:\s*\**([A-D])\**\b"),
-    re.compile(r"\\boxed\{\s*([A-D])\s*\}"),
-    re.compile(r"(?i)\b(?:correct\s+(?:answer|option|choice)\s+is|choose|select)\s+\**([A-D])\**\b"),
+    re.compile(r"(?im)(?:^|\n)\s*\**(?:Final\s+)?Answer\**\s*:\s*[\*`$\(\s]*([A-D])[\*`$\)\s]*(?:$|\n|\.)"),
+    re.compile(r"(?-i:\bAnswer\s*:\s*[\*`$\(\s]*([A-D])[\*`$\)\s]*(?=$|\s|[.,;]))"),
+    re.compile(r"\\boxed\{\s*(?:\\(?:text|textbf|mathrm|mathbf)\{\s*)?\(?[\s\\,;!\*]*([A-D])[\s\\,;!\*]*\)?\}?\s*\}"),
+    re.compile(r"\\boxed\{[^{}]*=\s*\(?[\s\\,;!\*]*([A-D])[\s\\,;!\*]*\)?\s*\}"),
+    re.compile(r"(?i)\b(?:correct\s+(?:answer|option|choice)\s+is|final\s+choice\s+is)\s*[\*`$\(\s]*([A-D])[\*`$\)\s]*(?=$|\s|[.,;])"),
 ]
 
 
@@ -70,14 +72,21 @@ def ensure_gpqa_csv() -> list[dict[str, Any]]:
 def extract_choice(text: str) -> str | None:
     if not text:
         return None
-    # Prefer the LAST occurrence of `Answer: X` (matching simple-evals / inspect_evals last-line instruction)
-    m_all = list(ANS_PATTERNS[0].finditer(text))
-    if m_all:
-        return m_all[-1].group(1).upper()
-    for pat in ANS_PATTERNS[1:]:
+    # Prefer the LAST explicit `Answer: X` or `\boxed{X}` near the end of the completion (case-exact A-D for prose safety)
+    best_pos = -1
+    best_letter: str | None = None
+    for pat in ANS_PATTERNS[:4]:
         ms = list(pat.finditer(text))
-        if ms:
-            return ms[-1].group(1).upper()
+        if ms and ms[-1].start() >= best_pos:
+            cand = ms[-1].group(1)
+            if cand in ("A", "B", "C", "D"):
+                best_pos = ms[-1].start()
+                best_letter = cand
+    if best_letter is not None:
+        return best_letter
+    ms_fb = [m for m in ANS_PATTERNS[4].finditer(text) if m.group(1) in ("A", "B", "C", "D")]
+    if ms_fb:
+        return ms_fb[-1].group(1)
     return None
 
 
@@ -126,6 +135,7 @@ async def run_eval(
     temperature: float = 1.0,
     top_p: float = 1.0,
     max_tokens: int = 65536,
+    model: str = "",
 ) -> dict[str, Any]:
     rows = ensure_gpqa_csv()
     items = build_epoch_items(rows, epochs=epochs)
@@ -149,8 +159,11 @@ async def run_eval(
     t_start = time.perf_counter()
 
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=concurrency + 8, max_keepalive_connections=concurrency)) as client:
-        m_resp = await client.get(f"{server.rstrip('/')}/v1/models", timeout=30.0)
-        model_id = m_resp.json()["data"][0]["id"]
+        if model:
+            model_id = model
+        else:
+            m_resp = await client.get(f"{server.rstrip('/')}/v1/models", timeout=30.0)
+            model_id = m_resp.json()["data"][0]["id"]
 
         async def _eval_one(it: dict[str, Any]) -> None:
             async with sem:
@@ -379,6 +392,7 @@ def compare_paired(cand_dir: Path, ref_dir: Path, out_path: Path, n_boot: int = 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="http://127.0.0.1:18092")
+    ap.add_argument("--model", default="")
     ap.add_argument("--arm", default="ac6_d2_w000")
     ap.add_argument("--out", default="")
     ap.add_argument("--epochs", type=int, default=4)
@@ -408,6 +422,7 @@ def main() -> None:
             temperature=args.temperature,
             top_p=args.top_p,
             max_tokens=args.max_tokens,
+            model=args.model,
         )
     )
 

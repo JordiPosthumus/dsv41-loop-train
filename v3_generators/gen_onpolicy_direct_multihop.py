@@ -93,6 +93,7 @@ def verify_direct_answer(task: dict[str, Any], content: str) -> tuple[bool, str]
     m_box = re.fullmatch(r"\\boxed\{(.+)\}", last)
     if m_box:
         last = m_box.group(1).strip().strip("`")
+    last = re.sub(r"<([^<>]+)>", r"\1", last)
     if task["family"] == "mod_dag":
         m_out = re.fullmatch(r"(?:OUT\s*=\s*)?(-?\d+)", last)
         if m_out:
