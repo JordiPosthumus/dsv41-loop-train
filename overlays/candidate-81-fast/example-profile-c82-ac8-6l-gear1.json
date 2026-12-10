@@ -1,0 +1,34 @@
+{
+  "extends": {
+    "config": "experiments/2026-10-26-spark-ds41f-candidate/candidate-82/tp3.json"
+  },
+  "set": {
+    "loop": {
+      "served_model_name": "loop",
+      "repo": "JordiHugging/spark-ds41f-loop-adapter",
+      "revision": "cf41a3ab58ab503f8a99b7da6932228c86176fe2",
+      "subdir": "checkpoints/adapter-candidate-8-6l_l30_35",
+      "depth": 2,
+      "anchor_only": true,
+      "anchor_1pass": true,
+      "cd_omega": 0.0,
+      "files": {
+        "loop.json": "f2cf480533b485c98c0812fd37846093e5caa5ea5666f73fe2f3ef7da541f019",
+        "entry.safetensors": "d8a973da12a54c8daf6e8f4bc446a3ec44bc820379f588299003f397c7286ed9",
+        "core/adapter.safetensors": "6f99fe0b7bc2ea6fc7c43838e49539e0964b6ba6936839d5e7b86db96f163f54",
+        "core/adapter_config.json": "5c7a4ca7e825fc788bed826150367ce73ace0d384a11b5a608c0611e94b2ee8c",
+        "coda/adapter.safetensors": "fed6deb8b4a9ee8a81f1a8c56e28634bf47ce7629c715d7609a03bc5f95d693d",
+        "coda/adapter_config.json": "c56d17352b3bd348afee14bc1108ae424529bec51a8d41d3f2c09536dd0940de",
+        "mtp_main_proj_folded_fp8_t2.safetensors": "1d561b88011b7013c23b2c5abc35679e90565a2661fae5f91bbf2c3502037d07"
+      },
+      "notes": "adapter-candidate-8-6l_l30_35 in Recommended Gear 1 (No-Loop 1-Pass 40L)"
+    }
+  },
+  "serve_options": {
+    "--limit-mm-per-prompt": "{}",
+    "--max-num-seqs": "16",
+    "--max-num-batched-tokens": "6144",
+    "--kv-cache-memory-bytes": "2415919104"
+  },
+  "notes": "spark-ds41f:candidate-82 native --model loop endpoint + adapter-candidate-8-6l_l30_35 in Gear 1 (replace revision with 40-char HF commit SHA)"
+}

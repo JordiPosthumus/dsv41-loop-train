@@ -173,11 +173,35 @@ def verify_ring2_isolated_and_preflight(check_nodes: bool = False) -> None:
                 raise RuntimeError(f"PREFLIGHT REFUSAL: external non-loopback connection on {R2_HEAD}:8000:\n{ln}")
 
 
+def _wait_for_server_ready(max_wait_s: float = 90.0) -> None:
+    deadline = time.time() + max_wait_s
+    while True:
+        try:
+            with urllib.request.urlopen(f"{SERVER}/health", timeout=6.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return
+        time.sleep(3.0)
+
+
 def run_step(desc: str, cmd: list[str]) -> float:
     verify_ring2_isolated_and_preflight(check_nodes=False)
+    is_http_eval = any(k in " ".join(cmd) for k in ("eval_", "lcb_eval.py", "gen_dsh_hermes_agents.py"))
+    if is_http_eval:
+        _wait_for_server_ready(90.0)
     t0 = time.perf_counter()
     print(f"\n=== [{time.strftime('%H:%M:%S')}] START: {desc} ===", flush=True)
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError:
+        if not is_http_eval:
+            raise
+        print(f"  [WARN] Transient HTTP/tunnel failure during '{desc}'; waiting for {SERVER}/health and retrying once...", flush=True)
+        _wait_for_server_ready(90.0)
+        subprocess.run(cmd, check=True)
     verify_ring2_isolated_and_preflight(check_nodes=False)
     dt = round(time.perf_counter() - t0, 1)
     print(f"=== [{time.strftime('%H:%M:%S')}] DONE: {desc} in {dt}s ===", flush=True)

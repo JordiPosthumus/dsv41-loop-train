@@ -170,6 +170,8 @@ async def audit_files_on_stargate(
     }
 
     async with httpx.AsyncClient() as client:
+        r_ping = await client.get(f"http://127.0.0.1:{ports[0]}/v1/models", timeout=5.0)
+        r_ping.raise_for_status()
         # 1. Audit SFT files (Stage 1 deterministic on 100% + Stage 3 StarGate sweep on low-pass m <= 2 / p <= 0.35 anomalies)
         for sp in sft_paths:
             if not sp.is_file():
@@ -237,7 +239,7 @@ async def audit_files_on_stargate(
                 reason = str(r.get("dpo_reason") or r.get("pair_type") or "")
                 is_brev_or_obj = any(
                     k in reason
-                    for k in ("long_pass", "bloated", "spiral_cap_fail", "spr_tier", "batch", "premature", "incomplete", "never_called")
+                    for k in ("long_pass", "long_think_pass", "bloated", "spiral_cap_fail", "spr_tier", "batch", "premature", "incomplete", "never_called")
                 )
                 if is_brev_or_obj:
                     return True, r, None

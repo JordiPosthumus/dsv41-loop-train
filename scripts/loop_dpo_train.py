@@ -100,6 +100,7 @@ class DPOConfig:
     gm_lr_mult: float = 10.0
     lora_lr: float = 1e-5
     tie_stream_gates: bool = False
+    control: bool = False
     turn_norm_dsml: bool = False
     wd: float = 0.01
     warmup_frac: float = 0.10
@@ -605,6 +606,7 @@ def main() -> None:
     ap.add_argument("--gm-lr-mult", type=float, default=15.0)
     ap.add_argument("--lora-lr", type=float, default=1e-5)
     ap.add_argument("--tie-stream-gates", action="store_true")
+    ap.add_argument("--control", action="store_true", help="Pure T=1 single-pass LoRA DPO (zero loop, entry frozen)")
     ap.add_argument("--turn-norm-dsml", action="store_true",
                     help="TB-GAE per-turn <|DSML|> action normalization on multi-turn DPO pairs")
     ap.add_argument("--low-mem", action="store_true", help="Disable keep_ffn_side/keep_attn_side for long multi-turn pairs")
@@ -671,8 +673,15 @@ def main() -> None:
     _tcg = float(os.environ.get("EXL3_TRAIN_CACHE_GB", "0"))
     if _tcg > 0:
         block.set_fast(prefetch=4, lazy_decode=True, expert_f32=False, expert_cache_gb=_tcg, compile=True)
-    spec, init_loop = LP.load_loop(Path(args.init_ckpt) / "loop")
+    init_loop_dir = Path(args.init_ckpt) / "loop" if (Path(args.init_ckpt) / "loop").is_dir() else Path(args.init_ckpt)
+    init_cfg_json = json.loads((init_loop_dir / "loop_config.json").read_text(encoding="utf-8"))
+    init_is_control = bool((((init_cfg_json.get("training") or {}).get("cfg") or {}).get("control", False)))
+    is_control = bool(args.control or init_is_control)
+    spec, init_loop = LP.load_loop(init_loop_dir)
     model = LP.LoopModel(args.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
+    model.control = is_control
+    if is_control:
+        model.passes = 1
     model.keep_ffn_side = not args.low_mem
     model.keep_attn_side = (not args.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     model.set_loop(init_loop)
@@ -693,6 +702,7 @@ def main() -> None:
         gm_lr_mult=args.gm_lr_mult,
         lora_lr=args.lora_lr,
         tie_stream_gates=bool(args.tie_stream_gates),
+        control=is_control,
         turn_norm_dsml=bool(args.turn_norm_dsml),
         seed=args.seed,
         ckpt_every=args.ckpt_every,
@@ -722,6 +732,30 @@ def main() -> None:
         if not val_rows:
             return
         tv = time.perf_counter()
+        if is_control:
+            if not _stock_t1_cached:
+                _stock_t1_cached.append(0.311941)
+            n1 = _stock_t1_cached[0]
+            c1 = float(LS.val_nll(model, val_rows, [1], scale=cfg.scale, batch=2, batch_tokens=16384)[1])
+            vrec: dict[str, Any] = {
+                "event": "val",
+                "step": cur_step,
+                "rows": len(val_rows),
+                "nll_by_T": {"1": round(n1, 6), "2": round(c1, 6)},
+                "nll_t1_control": round(c1, 6),
+                "nll_by_T_gates0": {"2": round(c1, 6)},
+                "gain_vs_stock_by_T": {"1": round(n1 - c1, 6), "2": round(n1 - c1, 6)},
+                "loop_gain_by_T": {"2": 0.0},
+                "t_val_s": round(time.perf_counter() - tv, 1),
+            }
+            with log_p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(vrec) + "\n")
+            print(
+                f"[dpo-val-1pass step={cur_step:03d}] Stock_T1={n1:.6f} Pure_1Pass_LoRA={c1:.6f} "
+                f"gain={n1 - c1:+.6f} ({vrec['t_val_s']}s)",
+                flush=True,
+            )
+            return
         max_t = max(2, int(cfg.max_train_passes))
         loop_ts = list(range(2, max_t + 1))
         run_ts = loop_ts if _stock_t1_cached else [1, *loop_ts]
@@ -780,9 +814,12 @@ def main() -> None:
         for _ in range(cfg.pairs_per_step):
             pos, neg = _pick_pair(draw_cursor)
             draw_cursor += 1
-            depth = LS.sample_depth(rng, cfg.max_train_passes, cfg.t2_prob)
-            if args.long_row_tokens > 0 and (len(pos["input_ids"]) + len(neg["input_ids"]) - 2) > args.long_row_tokens:
-                depth = min(depth, 2)
+            if is_control:
+                depth = 1
+            else:
+                depth = LS.sample_depth(rng, cfg.max_train_passes, cfg.t2_prob)
+                if args.long_row_tokens > 0 and (len(pos["input_ids"]) + len(neg["input_ids"]) - 2) > args.long_row_tokens:
+                    depth = min(depth, 2)
             model.passes = depth
             depths.append(depth)
             g, met = _pair_grads(model, pos, neg, cfg, none_lora)
@@ -797,7 +834,7 @@ def main() -> None:
             }
 
         mult = LP.cosine_lr(step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
-        max_depth = max(depths, default=0)
+        max_depth = 0 if is_control else max(depths, default=0)
         untouched_passes = {q for q in entry_steps if q >= max_depth}
 
         def lr_of(k: str) -> float:

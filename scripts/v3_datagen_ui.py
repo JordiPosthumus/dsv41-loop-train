@@ -11,10 +11,13 @@ License: MIT.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
+import socket
 import statistics
+import threading
 import time
 import urllib.request
 from collections import Counter
@@ -27,11 +30,20 @@ WORK = Path(os.environ.get("LOOP_WORK_DIR", str(Path(__file__).resolve().parent.
 TRACE_DIR = WORK / "v3_traces"
 PORT = int(os.environ.get("V3_UI_PORT", "8767"))
 
+_JSONL_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+_JSONL_LOCK = threading.Lock()
+_METRICS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_SNAPSHOT_CACHE: tuple[float, bytes, bytes] = (0.0, b"", b"")
+
 
 def _scrape_ring_metrics(port: int) -> dict[str, Any]:
+    now = time.monotonic()
+    cached = _METRICS_CACHE.get(port)
+    if cached and (now - cached[0]) < 4.0:
+        return cached[1]
     out: dict[str, Any] = {"ok": False, "running": 0, "waiting": 0, "kv_pct": 0.0, "gen_tok": 0}
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=1.2) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=0.35) as r:
             txt = r.read().decode("utf-8", errors="ignore")
         m_run = re.search(r"vllm:num_requests_running\{[^}]*\}\s+([0-9.eE+-]+)", txt)
         m_wait = re.search(r"vllm:num_requests_waiting\{[^}]*\}\s+([0-9.eE+-]+)", txt)
@@ -47,13 +59,22 @@ def _scrape_ring_metrics(port: int) -> dict[str, Any]:
         if m_gen:
             out["gen_tok"] = int(float(m_gen.group(1)))
     except Exception:
-        pass
+        if cached:
+            out = dict(cached[1])
+    _METRICS_CACHE[port] = (now, out)
     return out
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
+    st = path.stat()
+    key = str(path)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _JSONL_LOCK:
+        hit = _JSONL_CACHE.get(key)
+        if hit and (hit[0], hit[1]) == sig:
+            return hit[2]
     out = []
     for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         if not ln.strip():
@@ -62,6 +83,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             out.append(json.loads(ln))
         except Exception:
             pass
+    with _JSONL_LOCK:
+        _JSONL_CACHE[key] = (sig[0], sig[1], out)
     return out
 
 
@@ -419,6 +442,12 @@ def _build_snapshot() -> dict[str, Any]:
         ("w2i", WORK / "v4_wave2i_spatial_rsi_traces", "w2i_sft_winners.jsonl", "w2i_dpo_pairs.jsonl", "w2i_skipped.jsonl", "AC-7.1 c81 W2I"),
         ("w2j", WORK / "v4_wave2j_rest_em_traces", "w2j_sft_winners.jsonl", "w2j_dpo_pairs.jsonl", "w2j_skipped.jsonl", "AC-7.1 c81 W2J"),
         ("w3", WORK / "v4_wave3_ac9_seed_traces", "w3_sft_winners.jsonl", "w3_dpo_pairs.jsonl", "w3_skipped.jsonl", "AC-7.1 c81 W3-CAD3D"),
+        ("w4", WORK / "v4_wave4_solidcraft_wizard_traces", "w4_sft_winners.jsonl", "w4_dpo_pairs.jsonl", "w4_skipped.jsonl", "AC-8 W4-SolidCraft"),
+        ("w5", WORK / "v4_wave5_overnight_solidcraft_frontier_traces", "w5_sft_winners.jsonl", "w5_dpo_pairs.jsonl", "w5_skipped.jsonl", "AC-8 W5-Overnight14"),
+        ("w6", WORK / "v4_wave6_polite_ac9_flywheel_traces", "w6_sft_winners.jsonl", "w6_dpo_pairs.jsonl", "w6_skipped.jsonl", "AC-9 W6-Polite12"),
+        ("w7", WORK / "v4_wave7_gamedev_3d_healthy_wilks_traces", "w7_sft_winners.jsonl", "w7_dpo_pairs.jsonl", "w7_skipped.jsonl", "AC-9 W7-GameDev3D"),
+        ("w8", WORK / "v4_wave8_life_data_and_pd_stem_traces", "w8_sft_winners.jsonl", "w8_dpo_pairs.jsonl", "w8_skipped.jsonl", "AC-9.1 W8-STEM+Life"),
+        ("w9", WORK / "v4_wave9_overweight_feynman_and_clarity_traces", "w9_sft_winners.jsonl", "w9_dpo_pairs.jsonl", "w9_skipped.jsonl", "AC-9.1 W9-Feynman+3D"),
     ]
     extra_sft_rows: list[tuple[str, str, dict[str, Any]]] = []
     extra_dpo_rows: list[tuple[str, dict[str, Any]]] = []
@@ -1375,42 +1404,79 @@ async function poll() {
   } catch (e) {}
 }
 poll();
-setInterval(poll, 2500);
+setInterval(poll, 4500);
 </script>
 </body>
 </html>
 """
 
 
+def _cached_snapshot_bytes() -> tuple[bytes, bytes]:
+    global _SNAPSHOT_CACHE
+    now = time.monotonic()
+    if (now - _SNAPSHOT_CACHE[0]) < 1.5 and _SNAPSHOT_CACHE[1]:
+        return _SNAPSHOT_CACHE[1], _SNAPSHOT_CACHE[2]
+    raw = json.dumps(_build_snapshot()).encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=5)
+    _SNAPSHOT_CACHE = (now, raw, gz)
+    return raw, gz
+
+
+class DualStackServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _IPv6LoopbackServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
+    def address_string(self) -> str:
+        return str(self.client_address[0])
+
     def log_message(self, fmt: str, *args: Any) -> None:
         return
+
+    def _send_bytes(self, raw: bytes, gz: bytes | None, ctype: str) -> None:
+        ae = self.headers.get("Accept-Encoding", "")
+        use_gz = gz is not None and "gzip" in ae
+        payload = gz if use_gz else raw
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_GET(self) -> None:
         u = urlparse(self.path)
         if u.path in ("/", "/index.html"):
             raw = HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_bytes(raw, gzip.compress(raw, compresslevel=5), "text/html; charset=utf-8")
             return
         if u.path == "/api/state":
-            raw = json.dumps(_build_snapshot()).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            raw, gz = _cached_snapshot_bytes()
+            self._send_bytes(raw, gz, "application/json; charset=utf-8")
             return
         self.send_error(404)
 
 
 def main() -> None:
     TRACE_DIR.mkdir(parents=True, exist_ok=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"[v3_datagen_ui] Listening on http://127.0.0.1:{PORT}/", flush=True)
+    _cached_snapshot_bytes()  # pre-warm JSONL cache at startup
+    try:
+        srv6 = _IPv6LoopbackServer(("::1", PORT), Handler)
+        threading.Thread(target=srv6.serve_forever, daemon=True).start()
+    except Exception:
+        pass
+    srv = DualStackServer(("127.0.0.1", PORT), Handler)
+    print(f"[v3_datagen_ui] Listening on http://127.0.0.1:{PORT}/ and http://localhost:{PORT}/ (mtime-cached + gzip)", flush=True)
     srv.serve_forever()
 
 

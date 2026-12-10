@@ -194,12 +194,25 @@ def build_cases() -> list[dict[str, Any]]:
 async def run_one(client: httpx.AsyncClient, base_url: str, model: str, case: dict[str, Any]) -> dict[str, Any]:
     body = {"model": model, **case["payload"]}
     t0 = time.perf_counter()
-    resp = await client.post(
-        f"{base_url.rstrip('/')}/v1/messages",
-        json=body,
-        headers={"anthropic-version": "2023-06-01", "x-api-key": "dummy"},
-        timeout=360.0,
-    )
+    resp: httpx.Response | None = None
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            resp = await client.post(
+                f"{base_url.rstrip('/')}/v1/messages",
+                json=body,
+                headers={"anthropic-version": "2023-06-01", "x-api-key": "dummy"},
+                timeout=360.0,
+            )
+            break
+        except (httpx.HTTPError, OSError) as exc:
+            last_exc = exc
+            if attempt == 3:
+                raise
+            await asyncio.sleep(4.0 * (attempt + 1))
+    assert resp is not None or last_exc is not None
+    if resp is None:
+        raise RuntimeError(f"antirep request failed: {last_exc}")
     status = resp.status_code
     data = resp.json()
     dt = round(time.perf_counter() - t0, 2)

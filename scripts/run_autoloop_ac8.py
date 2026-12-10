@@ -119,6 +119,22 @@ def graceful_drain_ring2() -> None:
     print("[Ring-2] Drained cleanly with 0 in-flight requests!", flush=True)
 
 
+def _wait_ring2_health(max_wait_s: float = 90.0) -> None:
+    deadline = time.time() + max_wait_s
+    last_err: Exception | None = None
+    while True:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18092/health", timeout=10.0) as resp:
+                if resp.status == 200:
+                    return
+                last_err = RuntimeError(f"Ring 2 /health returned {resp.status}")
+        except Exception as exc:
+            last_err = exc
+        if time.time() >= deadline:
+            raise RuntimeError(f"Ring 2 /health did not recover within {max_wait_s}s: {last_err}")
+        time.sleep(4.0)
+
+
 def verify_and_resume_ring2(active_export: str, anchor_only: bool, anchor_1pass: bool, reuse_topk: bool, need_reboot_from_stock: bool) -> None:
     print(f"[Ring-2 Restore] Ensuring Ring 2 is serving {active_export} before resuming StarGate...", flush=True)
     if need_reboot_from_stock:
@@ -130,9 +146,7 @@ def verify_and_resume_ring2(active_export: str, anchor_only: bool, anchor_1pass:
             anchor_1pass=anchor_1pass,
             reuse_topk=reuse_topk,
         )
-    with urllib.request.urlopen("http://127.0.0.1:18092/health", timeout=10.0) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Ring 2 /health returned {resp.status} before resume!")
+    _wait_ring2_health(90.0)
     # Real completion smoke check on stock (and `loop` endpoint on candidate-82+)
     smoke_models = ["deepseek-v4.1-flash", "loop"] if CANDIDATE_BRANCH != "candidate-81" else ["deepseek-v4.1-flash"]
     ans = ""
@@ -144,9 +158,17 @@ def verify_and_resume_ring2(active_export: str, anchor_only: bool, anchor_1pass:
             "max_tokens": 32,
             "chat_template_kwargs": {"enable_thinking": False, "thinking": False},
         }).encode("utf-8")
-        req = urllib.request.Request("http://127.0.0.1:18092/v1/chat/completions", data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            ans = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+        for attempt in range(3):
+            try:
+                _wait_ring2_health(60.0)
+                req = urllib.request.Request("http://127.0.0.1:18092/v1/chat/completions", data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    ans = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(4.0)
         if "437" not in str(ans):
             raise RuntimeError(f"Ring 2 smoke test ({sm}) unexpected answer: {ans!r}")
     if DRAIN_MJS and pathlib.Path(DRAIN_MJS).is_file():
@@ -170,8 +192,19 @@ def collect_ratchet_metrics(label: str) -> dict[str, Any]:
     p16_p = res_dir / f"protocol16_{label}.json"
     if p16_p.is_file():
         p16 = json.loads(p16_p.read_text())
-        m["protocol16_rate"] = float(p16.get("pass_rate", 0.0))
-        m["protocol16_pass"] = int(p16.get("pass_count", 0))
+        p16_sum = p16.get("summary") or {}
+        m["protocol16_rate"] = float(
+            p16.get("pass_rate")
+            if p16.get("pass_rate") is not None
+            else (float(p16_sum.get("pass_pct", 0.0)) / 100.0)
+        )
+        m["protocol16_pass"] = int(
+            p16.get("pass_count")
+            if p16.get("pass_count") is not None
+            else p16_sum.get("total_passed", 0)
+        )
+        if p16_sum.get("median_tokens") is not None:
+            m["protocol16_median_tokens"] = float(p16_sum["median_tokens"])
 
     fc_p = res_dir / f"firecrawl_epistemic10_{label}.json"
     if fc_p.is_file():
@@ -188,8 +221,15 @@ def collect_ratchet_metrics(label: str) -> dict[str, Any]:
     for cand_f in ("regraded_summary.json", "summary.json"):
         if (lcb_dir / cand_f).is_file():
             ls = json.loads((lcb_dir / cand_f).read_text())
-            m["lcb_pass_rate"] = float(ls.get("pass_at_1") or ls.get("accuracy") or ls.get("pass_rate") or 0.0)
-            m["lcb_mean_tokens"] = float(ls.get("mean_tokens") or ls.get("avg_completion_tokens") or 0.0)
+            lcb_rate = ls.get("pass_at_1") or ls.get("accuracy") or ls.get("pass_rate")
+            if lcb_rate is None and ls.get("regraded_pct") is not None:
+                lcb_rate = float(ls["regraded_pct"]) / 100.0
+            m["lcb_pass_rate"] = float(lcb_rate or 0.0)
+            m["lcb_mean_tokens"] = float(
+                ls.get("mean_tokens") or ls.get("mean_completion_tokens") or ls.get("avg_completion_tokens") or 0.0
+            )
+            if ls.get("median_tokens") is not None:
+                m["lcb_median_tokens"] = float(ls["median_tokens"])
             break
 
     gpqa_dir = res_dir / f"gpqa_diamond_{label}"
@@ -197,6 +237,8 @@ def collect_ratchet_metrics(label: str) -> dict[str, Any]:
         gs = json.loads((gpqa_dir / "summary.json").read_text())
         m["gpqa_acc"] = float(gs.get("accuracy") or gs.get("mean_accuracy") or 0.0)
         m["gpqa_mean_tokens"] = float(gs.get("mean_tokens") or gs.get("avg_completion_tokens") or 0.0)
+        if gs.get("median_tokens") is not None:
+            m["gpqa_median_tokens"] = float(gs["median_tokens"])
 
     sb_dir = res_dir / "spark_official_bench" / f"{label}_single-stream"
     if sb_dir.is_dir():
@@ -205,6 +247,9 @@ def collect_ratchet_metrics(label: str) -> dict[str, Any]:
                 jd = json.loads(jf.read_text())
                 if any(k in str(jd) for k in ("tok", "throughput", "ttft", "accept")):
                     m["spark_bench_file"] = str(jf.name)
+                    tps_m = ((jd.get("summary") or {}).get("output_tps") or {}).get("mean")
+                    if tps_m is not None:
+                        m["output_tps_mean"] = round(float(tps_m), 2)
                     break
             except Exception:
                 pass
@@ -365,6 +410,23 @@ def train_loop_candidate(
     return exp_dir
 
 
+def _is_ratchet_complete(label: str) -> bool:
+    res_dir = EVAL_REPO / "results"
+    return (
+        (res_dir / f"gate_receipt_{label}.json").is_file()
+        and (res_dir / f"gpqa_diamond_{label}" / "summary.json").is_file()
+        and (res_dir / f"lcb53_64k_{label}" / "regraded_summary.json").is_file()
+    )
+
+
+def _has_single_stream_done(label: str) -> bool:
+    res_dir = EVAL_REPO / "results"
+    return (
+        (res_dir / f"parity_fingerprint_{label}.json").is_file()
+        and (res_dir / "spark_official_bench" / f"{label}_single-stream" / "c1.json").is_file()
+    )
+
+
 def run_gate(
     export_name: str,
     label: str,
@@ -375,6 +437,7 @@ def run_gate(
     anchor_1pass: bool = False,
     reuse_topk: bool = False,
     skip_boot: bool = False,
+    skip_spark_bench: bool = False,
 ) -> None:
     cmd = [
         sys.executable,
@@ -393,6 +456,8 @@ def run_gate(
         cmd.append("--reuse-topk")
     if skip_boot:
         cmd.append("--skip-boot")
+    if skip_spark_bench:
+        cmd.append("--skip-spark-bench")
     subprocess.run(cmd, check=True)
 
 
@@ -423,6 +488,7 @@ def main() -> None:
     )
     ap.add_argument("--skip-12l-data-arm", action="store_true")
     ap.add_argument("--skip-shorter-cores", action="store_true")
+    ap.add_argument("--hot-resume-current-boot-label", default="")
     args = ap.parse_args()
 
     rows_path = pathlib.Path(args.rows)
@@ -452,6 +518,11 @@ def main() -> None:
             sft_steps=54,
             dpo_steps=54,
         )
+    else:
+        cand_12l = WORK / "exports" / "adapter-candidate-8-12l_l24_35_tbgae"
+        if (cand_12l / "loop.json").is_file():
+            trained_12l = cand_12l
+            print(f"[Resume] Found already-trained 12L export: {trained_12l}", flush=True)
 
     if not args.skip_shorter_cores:
         proj_base = trained_12l if trained_12l is not None else (WORK / "exports" / args.champion_export)
@@ -469,6 +540,12 @@ def main() -> None:
                 dpo_steps=36,
             )
             trained_shorter.append((core_start, tag, s_rank, exp_dir))
+    else:
+        for core_start, tag, s_rank in ((28, "8l_l28_35", 1), (30, "6l_l30_35", 2)):
+            cand_s = WORK / "exports" / f"adapter-candidate-8-{tag}"
+            if (cand_s / "loop.json").is_file():
+                trained_shorter.append((core_start, tag, s_rank, cand_s))
+                print(f"[Resume] Found already-trained shorter-core export: {cand_s}", flush=True)
 
     # =========================================================================
     # PHASE 2: DRAIN RING 2 ONLY (RING 1 LIVE ALL NIGHT) + RUN HARDWARE GATES
@@ -481,9 +558,12 @@ def main() -> None:
 
     graceful_drain_ring2()
     try:
-        # 1. Same-night symmetric `candidate-81` baseline on AC-7.1 Gear 2 (fresh 2.25 GiB KV boot matching all candidate arms)
+        # 1. Same-night symmetric baseline on AC-7.1 Gear 2 (fresh 2.25 GiB KV boot matching all candidate arms)
         champ_lbl = "ac7_1_c81_gear2_ratchet"
-        run_gate(args.champion_export, champ_lbl, "ratchet", skip_boot=False)
+        if _is_ratchet_complete(champ_lbl):
+            print(f"[Resume] Reusing completed baseline ratchet {champ_lbl} from disk.", flush=True)
+        else:
+            run_gate(args.champion_export, champ_lbl, "ratchet", skip_boot=False)
         champ_metrics = collect_ratchet_metrics(champ_lbl)
         champ_iq = composite_iq(champ_metrics)
         append_ledger({"exp": "baseline_ac7_1_c81_gear2", "export": args.champion_export, "iq": round(champ_iq, 5), "metrics": champ_metrics})
@@ -503,8 +583,12 @@ def main() -> None:
         ]
 
         # 2. Exp 0: AC-7.1 Gear 1 (`1-Pass` 40L) + 0-ULP Parity vs 2-Pass Anchor
-        run_gate(args.champion_export, "ac8_exp0_anchor_2pass_parity", "parity", anchor_only=True, anchor_1pass=False)
-        run_gate(args.champion_export, "ac8_exp0_anchor_1pass_ratchet", "ratchet", anchor_only=True, anchor_1pass=True)
+        if not (EVAL_REPO / "results" / "parity_fingerprint_ac8_exp0_anchor_2pass_parity.json").is_file():
+            run_gate(args.champion_export, "ac8_exp0_anchor_2pass_parity", "parity", anchor_only=True, anchor_1pass=False)
+        if _is_ratchet_complete("ac8_exp0_anchor_1pass_ratchet"):
+            print("[Resume] Reusing completed Exp-0 Gear-1 ratchet ac8_exp0_anchor_1pass_ratchet from disk.", flush=True)
+        else:
+            run_gate(args.champion_export, "ac8_exp0_anchor_1pass_ratchet", "ratchet", anchor_only=True, anchor_1pass=True)
         fp_2p = json.loads((EVAL_REPO / "results" / "parity_fingerprint_ac8_exp0_anchor_2pass_parity.json").read_text())
         fp_1p = json.loads((EVAL_REPO / "results" / "parity_fingerprint_ac8_exp0_anchor_1pass_ratchet.json").read_text())
         exact_parity = fp_2p["sha256"] == fp_1p["sha256"]
@@ -542,7 +626,11 @@ def main() -> None:
         # 3. Exp 0.5: AC-8 12L (L24-35) in BOTH Gear 2 (`T=2` 52L) AND Gear 1 (`1-Pass` 40L)!
         if trained_12l is not None:
             lbl12_g2 = "ac8_12l_l24_35_tbgae_ratchet"
-            run_gate(trained_12l.name, lbl12_g2, "ratchet")
+            if _is_ratchet_complete(lbl12_g2):
+                print(f"[Resume] Reusing completed 12L Gear-2 ratchet {lbl12_g2} from disk.", flush=True)
+            else:
+                hot_12l = (args.hot_resume_current_boot_label == lbl12_g2 and _has_single_stream_done(lbl12_g2))
+                run_gate(trained_12l.name, lbl12_g2, "ratchet", skip_boot=hot_12l, skip_spark_bench=hot_12l)
             em12 = collect_ratchet_metrics(lbl12_g2)
             eiq12 = composite_iq(em12)
             keep12 = (
@@ -573,7 +661,10 @@ def main() -> None:
                 })
 
             lbl12_g1 = "ac8_12l_gear1_1pass_ratchet"
-            run_gate(trained_12l.name, lbl12_g1, "ratchet", anchor_only=True, anchor_1pass=True)
+            if _is_ratchet_complete(lbl12_g1):
+                print(f"[Resume] Reusing completed 12L Gear-1 ratchet {lbl12_g1} from disk.", flush=True)
+            else:
+                run_gate(trained_12l.name, lbl12_g1, "ratchet", anchor_only=True, anchor_1pass=True)
             em12_g1 = collect_ratchet_metrics(lbl12_g1)
             eiq12_g1 = composite_iq(em12_g1)
             keep12_g1 = (
@@ -606,7 +697,10 @@ def main() -> None:
         # 4. Exp 1 & Exp 2: AC-8 Shorter State-Carry Cores (8L L28-35 and 6L L30-35, "Gear 1.5")
         for core_start, tag, s_rank, exp_dir in trained_shorter:
             lbl = f"ac8_{tag}_ratchet"
-            run_gate(exp_dir.name, lbl, "ratchet")
+            if _is_ratchet_complete(lbl):
+                print(f"[Resume] Reusing completed {tag} ratchet {lbl} from disk.", flush=True)
+            else:
+                run_gate(exp_dir.name, lbl, "ratchet")
             em = collect_ratchet_metrics(lbl)
             eiq = composite_iq(em)
             keep = (
