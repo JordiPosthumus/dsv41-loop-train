@@ -1,14 +1,11 @@
-# [FROZEN & RETIRED] DeepSeek-V4.1-Flash Recurrent Loop Training (`dsv41-loop-train`)
+# DeepSeek-V4.1-Flash Recurrent Loop Training (`dsv41-loop-train`)
 
-> [!IMPORTANT]
-> **THIS REPOSITORY IS FROZEN AND RETIRED — SUPERSEDED BY [`JordiPosthumus/ExamReflex`](https://github.com/JordiPosthumus/ExamReflex)**
+> [!NOTE]
+> **Navigating the Chain of Exploration (`Stage 1 of 3` → Active Continuation in [`JordiPosthumus/ExamReflex`](https://github.com/JordiPosthumus/ExamReflex))**
 >
-> Controlled causal ablations falsified three core assumptions in this historical repository:
-> 1. **Recurrent layer looping (`T = 2 / 3`), entry projections, and `DSpark` drafter sidecar surgery were unnecessary:** Training a pure **single-pass `17.39M`-parameter LoRA from scratch** across only `8` late decision layers (`L30–37`, `r = 32`, `80%` of `DeepSeek-V4.1-Flash` frozen, zero loop, zero Stage-2 DPO) hits **`18 / 19 (94.7%)` on `Agentic19`** (`-18.9%` median tokens vs. Stock, beating `AC-7.1`'s `16 / 19`), **`18 / 20 (90.0%)` on `LiveCodeBench v6 Hard-20`**, and **`181 / 198 (91.4%)` on `GPQA Diamond`** (`-26.3%` median tokens) at native 40-layer single-pass speed.
-> 2. **Blind `L_(1)` minimum-length compression & `<think>`-masked brevity DPO harmed hard tasks:** Forcing shortest-of-N across every task triggered `0`-token `<think></think>` collapse on multi-turn tool calls and pushed hard algorithmic/repository problems below their **Under-Thinking Floor (`PASS > FAIL`)**.
-> 3. **Active home:** All current weights (`SC1` / `SC5`), 100% Pure-Stock datasets, `GPQA Transferable` vs. `Arcane` analysis, and our **24-Rollout Optimal Trace-Length Database & Exam Reflex Generator** live at **[`https://github.com/JordiPosthumus/ExamReflex`](https://github.com/JordiPosthumus/ExamReflex)** (companion write-ups on [`jordisblog.com`](https://jordisblog.com)).
->
-> *This repository remains archived in read-only form solely for historical reproducibility of earlier blog posts and `AC-6` / `AC-7.1` receipts.*
+> 1. **Stage 1 — Recurrent-Depth Loop SFT & Stage-2 DPO (`AC-5` → `AC-7.1`, *you are here*):** [`dsv41-loop-train`](https://github.com/JordiPosthumus/dsv41-loop-train) & [`spark-ds41f-loop-data`](https://github.com/JordiPosthumus/spark-ds41f-loop-data) — untied `T = 2` recurrent adapters, `<think>`-masked DPO, and `DSpark` drafter sidecars building on Jason Titus's looped `DeepSeek-V4.1-Flash` architecture and Christopher Owen's `spark-ds41f` PR #1357.
+> 2. **Stage 2 — Causal Single-Pass Falsification & `GPQA` Exam-Reflex Split (`SC1` / `SC2`):** [`ExamReflex`](https://github.com/JordiPosthumus/ExamReflex) — proving a pure single-pass `17.39M`-parameter `L30–37` LoRA (`80%` frozen, zero loop, zero DPO) matches or exceeds the looped stacks (`18/19` `Agentic19`, `18/20` `LCB Hard-20`, `181/198` `GPQA Diamond`).
+> 3. **Stage 3 — The 24-Rollout Optimal Trace-Length Database (`SC5`, *current active work*):** [`ExamReflex`](https://github.com/JordiPosthumus/ExamReflex) — replacing global shortest-of-N selection with empirical per-task `PASS`-vs-`FAIL` reasoning floors (`mastered_pure_reflex`, `overthinking_spiral`, `underthinking_floor`). Companion write-ups live on [`jordisblog.com`](https://jordisblog.com).
 
 ---
 
