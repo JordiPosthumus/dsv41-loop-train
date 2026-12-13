@@ -1,4 +1,16 @@
-# DeepSeek-V4.1-Flash Recurrent Loop Training (`dsv41-loop-train`)
+# [FROZEN & RETIRED] DeepSeek-V4.1-Flash Recurrent Loop Training (`dsv41-loop-train`)
+
+> [!IMPORTANT]
+> **THIS REPOSITORY IS FROZEN AND RETIRED — SUPERSEDED BY [`JordiPosthumus/ExamReflex`](https://github.com/JordiPosthumus/ExamReflex)**
+>
+> Controlled causal ablations falsified three core assumptions in this historical repository:
+> 1. **Recurrent layer looping (`T = 2 / 3`), entry projections, and `DSpark` drafter sidecar surgery were unnecessary:** Training a pure **single-pass `17.39M`-parameter LoRA from scratch** across only `8` late decision layers (`L30–37`, `r = 32`, `80%` of `DeepSeek-V4.1-Flash` frozen, zero loop, zero Stage-2 DPO) hits **`18 / 19 (94.7%)` on `Agentic19`** (`-18.9%` median tokens vs. Stock, beating `AC-7.1`'s `16 / 19`), **`18 / 20 (90.0%)` on `LiveCodeBench v6 Hard-20`**, and **`181 / 198 (91.4%)` on `GPQA Diamond`** (`-26.3%` median tokens) at native 40-layer single-pass speed.
+> 2. **Blind `L_(1)` minimum-length compression & `<think>`-masked brevity DPO harmed hard tasks:** Forcing shortest-of-N across every task triggered `0`-token `<think></think>` collapse on multi-turn tool calls and pushed hard algorithmic/repository problems below their **Under-Thinking Floor (`PASS > FAIL`)**.
+> 3. **Active home:** All current weights (`SC1` / `SC5`), 100% Pure-Stock datasets, `GPQA Transferable` vs. `Arcane` analysis, and our **24-Rollout Optimal Trace-Length Database & Exam Reflex Generator** live at **[`https://github.com/JordiPosthumus/ExamReflex`](https://github.com/JordiPosthumus/ExamReflex)** (companion write-ups on [`jordisblog.com`](https://jordisblog.com)).
+>
+> *This repository remains archived in read-only form solely for historical reproducibility of earlier blog posts and `AC-6` / `AC-7.1` receipts.*
+
+---
 
 Clean-room data generation, Wilks order-statistic filtering, untied `T=2` recurrent Loop SFT, turn-balanced `<think>`-masked Stage-2 DPO (`TB-GAE`), automated inline answer auditing, and deterministic evaluation harnesses for **`DeepSeek-V4.1-Flash-1017`** (`sushi-dsv41-loop-v1`, MIT).
 
